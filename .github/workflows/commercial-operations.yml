@@ -24,6 +24,7 @@ jobs:
           caps_code="$(curl --silent --show-error --output /tmp/caps.json --write-out '%{http_code}' --max-time 15 "$base/api/portal/auth/capabilities")"
           home_code="$(curl --silent --show-error --output /tmp/home.html --write-out '%{http_code}' --max-time 15 "$base/")"
 
+          echo "HTTP status: health=$health_code readiness=$ready_code auth=$caps_code homepage=$home_code"
           test "$health_code" = "200"
           test "$ready_code" = "200"
           test "$caps_code" = "200"
@@ -42,4 +43,19 @@ jobs:
           NODE
 
           grep -Fqi '<!doctype html>' /tmp/home.html
-          echo "Commercial production monitor PASS"
+          echo "Commercial production availability PASS"
+
+  release-consistency-check:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify production release independently of availability
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --max-time 15 \
+            --output /tmp/commercial-release.json \
+            https://cstlogistic.co.id/api/portal/release-info
+          node scripts/check-commercial-release.mjs /tmp/commercial-release.json
