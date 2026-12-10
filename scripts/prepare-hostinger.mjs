@@ -2,6 +2,7 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { cp, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
+import { resolveBuildProvenance } from "./resolve-build-provenance.mjs";
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(scriptDir, "..");
@@ -40,6 +41,24 @@ if (!releaseId) {
 }
 releaseId ||= "unknown";
 
+// Record build provenance independently of the legacy configured release marker.
+const provenanceFile = path.join(outputDir, "release-provenance.json");
+await rm(provenanceFile, { force: true });
+let gitHead = "";
+try {
+  const gitOptions = {
+    cwd: repoRoot, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"],
+  };
+  const checkoutRoot = execFileSync("git", ["rev-parse", "--show-toplevel"], gitOptions).trim();
+  if (path.resolve(checkoutRoot) === path.resolve(repoRoot)) {
+    gitHead = execFileSync("git", ["rev-parse", "HEAD"], gitOptions).trim();
+  }
+} catch {}
+const provenance = resolveBuildProvenance({
+  gitHead,
+  ciSha: process.env.GITHUB_SHA,
+  configuredRelease: process.env.PORTAL_RELEASE_ID,
+});
 await rm(serverOutput, { recursive: true, force: true });
 await cp(serverSource, serverOutput, { recursive: true });
 
@@ -70,5 +89,7 @@ await writeFile(
   }, null, 2) + "\n",
   "utf8",
 );
+
+await writeFile(provenanceFile, JSON.stringify(provenance, null, 2) + "\n", "utf8");
 
 console.log(`Prepared Hostinger Customer Portal bundle in ./dist (release ${releaseId})`);

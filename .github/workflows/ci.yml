@@ -35,6 +35,7 @@ jobs:
           fi
           node scripts/ensure-esbuild-executable.mjs
           test -x "$binary"
+      - run: node --test scripts/tests/build-provenance.node-test.mjs
       - run: pnpm test
         env:
           SUPABASE_DATABASE_URL_DEV: postgresql://ci:ci@127.0.0.1:5432/ci
