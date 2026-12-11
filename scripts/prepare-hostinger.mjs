@@ -2,6 +2,7 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { cp, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
+import { resolveBuildProvenance } from "./resolve-build-provenance.mjs";
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(scriptDir, "..");
@@ -9,6 +10,9 @@ const outputDir = path.join(repoRoot, "dist");
 const publicDir = path.join(outputDir, "public");
 const serverSource = path.join(repoRoot, "server");
 const serverOutput = path.join(outputDir, "server");
+const provenanceFile = path.join(outputDir, "release-provenance.json");
+// Clear old metadata before any packaging preflight can fail.
+await rm(provenanceFile, { force: true });
 const rootPackage = JSON.parse(
   await readFile(path.join(repoRoot, "package.json"), "utf8"),
 );
@@ -40,6 +44,35 @@ if (!releaseId) {
 }
 releaseId ||= "unknown";
 
+// Record build provenance independently of the legacy configured release marker.
+let gitHead = "";
+let checkoutState = "git-unavailable";
+const gitOptions = {
+  cwd: repoRoot, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"],
+};
+try {
+  const checkoutRoot = execFileSync("git", ["rev-parse", "--show-toplevel"], gitOptions).trim();
+  if (path.resolve(checkoutRoot) !== path.resolve(repoRoot)) {
+    checkoutState = "root-mismatch";
+  } else {
+    checkoutState = "inspection-failed";
+    gitHead = execFileSync("git", ["rev-parse", "HEAD"], gitOptions).trim();
+    if (!/^[a-f0-9]{40}$/.test(gitHead)) {
+      checkoutState = "invalid-head";
+      gitHead = "";
+    } else {
+      const status = execFileSync("git", ["status", "--porcelain", "--untracked-files=normal"], gitOptions);
+      checkoutState = status.trim() ? "modified" : "clean";
+    }
+  }
+} catch {
+  // Keep the specific failure state; do not log command output.
+}
+const provenance = resolveBuildProvenance({
+  gitHead, checkoutState,
+  ciSha: process.env.GITHUB_SHA,
+  configuredRelease: process.env.PORTAL_RELEASE_ID,
+});
 await rm(serverOutput, { recursive: true, force: true });
 await cp(serverSource, serverOutput, { recursive: true });
 
@@ -71,4 +104,7 @@ await writeFile(
   "utf8",
 );
 
-console.log(`Prepared Hostinger Customer Portal bundle in ./dist (release ${releaseId})`);
+await writeFile(provenanceFile, JSON.stringify(provenance, null, 2) + "\n", "utf8");
+
+console.log("Prepared Hostinger Customer Portal bundle in ./dist");
+console.log("Build provenance (diagnostic only)", JSON.stringify(provenance));
