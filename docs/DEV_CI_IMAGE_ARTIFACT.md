@@ -11,7 +11,9 @@ never promote an image from a PR test-merge run.
 The producer checks the clean CI checkout against GITHUB_SHA, builds a linux/amd64
 image using the existing DEV Dockerfile, and verifies four critical image file
 hashes against that checkout. It records the exact commit, run ID, event, image
-config ID, archive digest and unique CI-only image tag. The metadata verifier
+daemon image ID, portable config digest, archive digest and unique CI-only image tag.
+The daemon ID is diagnostic and may represent an OCI index; it is not used as
+the config digest. Export selects linux/amd64 explicitly. The metadata verifier
 does not load, extract layers, or execute the image. Its synthetic fixtures test
 metadata, not actual runnable image contents or signatures.
 

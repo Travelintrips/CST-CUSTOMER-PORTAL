@@ -32,17 +32,25 @@ for file in server/index.mjs server/billing-operations.mjs server/marketplace-se
   test "$actual" = "$expected"
 done
 image_id="$(docker image inspect -f '{{.Id}}' "$tag")"
-docker save "$tag" | gzip -1 > "$out/dev-image.tar.gz"
+docker save --platform linux/amd64 "$tag" | gzip -1 > "$out/dev-image.tar.gz"
 python3 - "$out" "$tag" "$image_id" <<'PY'
-import hashlib,json,os,sys
+import hashlib,json,os,sys,tarfile
 from pathlib import Path
 out=Path(sys.argv[1])
 with (out/"dev-image.tar.gz").open("rb") as f:
     sha=hashlib.file_digest(f,"sha256").hexdigest()
+# Docker's daemon ID may be an index digest; derive the portable config
+# digest from the selected platform archive, not the daemon's ID.
+with tarfile.open(out/"dev-image.tar.gz", "r:gz") as tar:
+    entries=json.load(tar.extractfile("manifest.json"))
+    assert len(entries)==1 and entries[0]["RepoTags"]==[sys.argv[2]]
+    config=tar.getmember(entries[0]["Config"])
+    assert config.isfile() and config.size <= 2*1024*1024
+    config_digest="sha256:"+hashlib.sha256(tar.extractfile(config).read()).hexdigest()
 m={"schema":1,"repository":os.environ["GITHUB_REPOSITORY"],
    "sourceSha":os.environ["GITHUB_SHA"],"runId":os.environ["GITHUB_RUN_ID"],
    "event":os.environ["GITHUB_EVENT_NAME"],"platform":"linux/amd64",
-   "tag":sys.argv[2],"imageId":sys.argv[3],"archiveSha256":sha}
+   "tag":sys.argv[2],"daemonImageId":sys.argv[3],"configDigest":config_digest,"archiveSha256":sha}
 (out/"image-provenance.json").write_text(json.dumps(m,indent=2)+"\n")
 PY
 python3 scripts/verify-dev-ci-image.py --directory "$out" --source-sha "$GITHUB_SHA" \

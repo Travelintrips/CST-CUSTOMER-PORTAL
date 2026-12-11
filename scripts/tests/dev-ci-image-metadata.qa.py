@@ -48,7 +48,8 @@ class ArchiveTest(unittest.TestCase):
                 add("manifest.json", b"[]")
         data = {"schema": 1, "repository": module.REPO, "sourceSha": SHA,
                 "tag": TAG, "runId": RUN, "event": "push", "platform": "linux/amd64",
-                "imageId": "sha256:" + cfg_id,
+                "daemonImageId": "sha256:" + "d"*64,
+                "configDigest": "sha256:" + cfg_id,
                 "archiveSha256": module.digest(self.root / "dev-image.tar.gz")}
         self.write(data)
         return data
@@ -62,6 +63,19 @@ class ArchiveTest(unittest.TestCase):
     def test_matching_archive(self):
         self.fixture()
         self.assertEqual(self.verify()["status"], "PASS_ARCHIVE_METADATA")
+
+    def test_daemon_id_can_differ_from_config_digest(self):
+        data=self.fixture()
+        result=self.verify()
+        self.assertNotEqual(result["daemonImageId"], result["configDigest"])
+        self.assertEqual(result["configDigest"], data["configDigest"])
+
+    def test_invalid_daemon_id(self):
+        data=self.fixture()
+        data["daemonImageId"]="not-a-digest"
+        self.write(data)
+        with self.assertRaisesRegex(ValueError, "invalid daemon image ID"):
+            self.verify()
 
     def test_wrong_expected_source(self):
         self.fixture()
@@ -87,7 +101,7 @@ class ArchiveTest(unittest.TestCase):
 
     def test_image_config_id_mismatch(self):
         data=self.fixture()
-        data["imageId"]="sha256:"+"0"*64
+        data["configDigest"]="sha256:"+"0"*64
         self.write(data)
         with self.assertRaisesRegex(ValueError, "configuration digest mismatch"):
             self.verify()

@@ -54,8 +54,10 @@ def verify(directory, source_sha, run_id, event):
     require(data.get("runId") == str(run_id) and data.get("event") == event,
             "workflow identity mismatch")
     require(data.get("platform") == "linux/amd64", "unexpected platform")
-    require(IMAGE_ID.fullmatch(str(data.get("imageId", ""))) is not None,
-            "invalid image ID")
+    require(IMAGE_ID.fullmatch(str(data.get("daemonImageId", ""))) is not None,
+            "invalid daemon image ID")
+    require(IMAGE_ID.fullmatch(str(data.get("configDigest", ""))) is not None,
+            "invalid configuration digest")
     require(DIGEST.fullmatch(str(data.get("archiveSha256", ""))) is not None,
             "invalid archive digest")
     require(digest(archive) == data["archiveSha256"], "image archive digest mismatch")
@@ -82,7 +84,7 @@ def verify(directory, source_sha, run_id, event):
                 "unexpected image config size")
         with tar.extractfile(config) as f:
             raw = f.read()
-        require("sha256:" + hashlib.sha256(raw).hexdigest() == data["imageId"],
+        require("sha256:" + hashlib.sha256(raw).hexdigest() == data["configDigest"],
                 "image configuration digest mismatch")
         obj = json.loads(raw)
         require(isinstance(obj, dict) and isinstance(obj.get("config"), dict),
@@ -99,7 +101,8 @@ def verify(directory, source_sha, run_id, event):
         require(all(isinstance(n, str) and safe_name(n) and tar.getmember(n).isfile()
                     for n in layers), "image layer missing")
     return {"status": "PASS_ARCHIVE_METADATA", "sourceSha": source_sha,
-            "imageId": data["imageId"], "runId": str(run_id), "event": event}
+            "daemonImageId": data["daemonImageId"], "configDigest": data["configDigest"],
+            "runId": str(run_id), "event": event}
 
 
 if __name__ == "__main__":
@@ -113,5 +116,21 @@ if __name__ == "__main__":
         print(json.dumps(verify(args.directory, args.source_sha, args.run_id, args.event)))
     except (ValueError, KeyError, TypeError, OSError, tarfile.TarError) as exc:
         # Failure categories only; do not dump archive contents.
-        print("DEV image archive verification failed: " + type(exc).__name__)
+        reason = str(exc) if type(exc) is ValueError and str(exc) in {
+            "invalid expected source SHA", "invalid expected workflow run",
+            "invalid expected event", "image provenance missing or oversized",
+            "image archive missing or oversized", "invalid provenance object",
+            "unexpected provenance schema or repository", "image source or tag mismatch",
+            "workflow identity mismatch", "unexpected platform", "invalid daemon image ID",
+            "invalid configuration digest", "invalid archive digest",
+            "image archive digest mismatch", "unsafe or duplicate archive path",
+            "unexpected archive member type", "unexpected image metadata member",
+            "expected exactly one image", "invalid image manifest entry",
+            "unexpected image tags", "unsafe image configuration path",
+            "unexpected image config size", "image configuration digest mismatch",
+            "invalid image configuration", "missing image labels",
+            "image config platform mismatch", "image revision label mismatch",
+            "invalid image layer list", "image layer missing"
+        } else type(exc).__name__
+        print("DEV image archive verification failed: " + reason)
         raise SystemExit(1)
