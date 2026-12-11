@@ -94,3 +94,33 @@ exact-SHA official staging image and authenticated delivery verification. The
 existing live environment and timer remain unchanged by this source candidate.
 No writer activation, finance approval, credentials or PROD deployment is part
 of this work. Do not interpret a CI-image success as Issue238 QA or invoice PASS.
+
+## Slow artifact transport: resumable transfer
+
+Measurements on 11 December 2026 from the DEV VPS showed about 36-37 KB/s
+for both the small Actions bundle and the official 174456977-byte image ZIP,
+while the GitHub homepage response was much faster. An ordinary authenticated
+Range request to the official artifact endpoint returned HTTP 206 with exact
+Content-Range and Content-Length. This identifies a slow artifact delivery
+path, not an application or Finance regression.
+
+The fetcher now retains one private partial artifact in
+/var/cache/cst-customer-portal-dev-ci-image, keyed by official artifact ID and
+published ZIP SHA-256. A bounded attempt downloads sequential 1 MiB ranges,
+checks the status, range, total size and body length, and saves progress after
+each complete chunk. A subsequent authorized attempt resumes that same artifact.
+The cache is locked, rejects unsafe files, and removes stale artifact parts.
+No partial artifact is published or loaded. Final SHA-256 and all existing
+staging, source, loaded-image and certified-ref checks still apply. Corrupted
+complete caches are discarded. No new credentials or signed URLs are stored.
+
+This change prevents restarting a large download from byte zero; it does not
+increase the underlying network speed. The 200-second per-attempt budget leaves
+time for existing deployment checks. At the measured throughput the first full
+transfer still requires many bounded attempts or a suitable transfer window.
+The 17 new synthetic transfer cases and 10 existing fetch regressions passed.
+A live acceptance using the exact official artifact validated two successive
+65536-byte HTTP 206 ranges with intentional interruption and resume; scratch
+files were removed. That is real resume evidence, not a completed image or
+successful image-based rollout. No change to active delivery mode, Finance,
+credentials, or PROD was made.

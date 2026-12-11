@@ -12,6 +12,8 @@ on:
       - scripts/stage-dev-ci-image.py
       - scripts/tests/dev-ci-image-stage.qa.py
       - scripts/fetch-dev-ci-image.py
+      - scripts/dev-ci-image-transfer.py
+      - scripts/tests/dev-ci-image-transfer.qa.py
       - scripts/tests/dev-ci-image-fetch.qa.py
       - scripts/verify-loaded-dev-ci-image.py
       - scripts/prepare-dev-ci-image-candidate.sh
@@ -35,6 +37,8 @@ jobs:
         run: python3 -B scripts/tests/dev-ci-image-stage.qa.py
       - name: Synthetic authenticated image delivery regression
         run: python3 -B scripts/tests/dev-ci-image-fetch.qa.py
+      - name: Resumable artifact transfer regression
+        run: python3 -B scripts/tests/dev-ci-image-transfer.qa.py
       - name: Synthetic loaded image and deployment choice regression
         run: python3 -B scripts/tests/dev-ci-image-loaded.qa.py
       - name: Preserve original Invoice deployment source contract
