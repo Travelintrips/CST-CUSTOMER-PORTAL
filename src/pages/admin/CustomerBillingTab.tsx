@@ -277,7 +277,7 @@ export function CustomerBillingTab({ initialView = "all" }: { initialView?: "all
                     automaticInvoiceIds.includes(Number(invoice.id))
                       ? <div className="flex max-w-xs flex-col gap-2">
                           <p className="text-xs text-slate-500">
-                            Invoice QA CST-DEV #108: hanya diproses setelah tindakan Admin Email OTP dan validasi server. Tidak ada penerbitan saat halaman dibuka.
+                            Invoice QA CST-DEV #108: pemeriksaan awal tidak sama dengan persetujuan penerbitan. Penerbitan hanya melalui tindakan Admin Email OTP dan validasi server. Tidak ada penerbitan saat halaman dibuka.
                           </p>
                           <button type="button" disabled={busy !== null || invoice.id !== 108}
                             onClick={() => void issueAutomaticPilot(invoice.id)}

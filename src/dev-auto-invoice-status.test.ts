@@ -11,13 +11,17 @@ const env = {
 };
 const user = { id: 11, role: "admin", email: "admcst001@gmail.com", authMethod: "email_otp" };
 
-function fakeDb({ actor = false, invoice = "to_invoice", issuer = true } = {}) {
+function fakeDb({ actor = false, invoice = "to_invoice", issuer = true,
+  invoiceNumber = null, orderExists = true }: {
+    actor?: boolean; invoice?: string; issuer?: boolean;
+    invoiceNumber?: string | null; orderExists?: boolean;
+  } = {}) {
   const dbQuery = vi.fn(async (sql: string) => {
     expect(sql.trimStart().toLowerCase().startsWith("select")).toBe(true);
     expect(sql.toLowerCase()).not.toMatch(/for update|for share|insert |update |delete |alter |call /);
     if (sql.includes("public.users")) return {rows: issuer ? [{id: "canonical-id"}] : []};
     if (sql.includes("source_actors_dev")) return {rows: [{enabled: actor}]};
-    if (sql.includes("sales_documents")) return {rows: [{id:108, invoice_status:invoice, invoice_number:null}]};
+    if (sql.includes("sales_documents")) return {rows: orderExists ? [{id:108, invoice_status:invoice, invoice_number:invoiceNumber}] : []};
     throw new Error("Unexpected SQL");
   });
   return dbQuery;
@@ -40,6 +44,25 @@ describe("DEV invoice dashboard read-only status", () => {
     const result = await readDevAutoInvoiceStatus({user,dbQuery:fakeDb({actor:true,invoice:"invoiced"}),env});
     expect(result.ready).toBe(false);
     expect(result.blocked).toBe(true);
+  });
+  it("blocks a pre-existing invoice number even if the order status is to_invoice", async () => {
+    const result = await readDevAutoInvoiceStatus({user,dbQuery:fakeDb({actor:true,invoiceNumber:"QA-EXISTING-108"}),env});
+    expect(result).toMatchObject({httpStatus:200,readOnly:true,actorReady:true,ready:false,blocked:true,invoiced:0});
+    expect(result.results?.[0]?.message).toContain("Nomor invoice sudah tercatat");
+  });
+  it("reports already invoiced independently of the inactive AR actor", async () => {
+    const result = await readDevAutoInvoiceStatus({user,dbQuery:fakeDb({actor:false,invoice:"invoiced",invoiceNumber:"QA-EXISTING-108"}),env});
+    expect(result).toMatchObject({actorReady:false,ready:false,blocked:true,invoiced:0});
+    expect(result.results?.[0]?.message).toContain("tidak perlu diterbitkan ulang");
+  });
+  it("reports missing pilot identity rather than implying re-login will fix it", async () => {
+    const result = await readDevAutoInvoiceStatus({user,dbQuery:fakeDb({actor:false,orderExists:false}),env});
+    expect(result).toMatchObject({actorReady:false,ready:false,blocked:true});
+    expect(result.results?.[0]?.message).toContain("tidak cocok dengan identitas pilot");
+  });
+  it("explains the inactive AR actor independently of the login session", async () => {
+    const result = await readDevAutoInvoiceStatus({user,dbQuery:fakeDb(),env});
+    expect(result.results?.[0]?.message).toContain("Login ulang tidak mengaktifkan sumber AR");
   });
   it("refuses missing signed OTP, unauthorized canonical actor, or PROD without reading financial data", async () => {
     const noOtp = fakeDb();
