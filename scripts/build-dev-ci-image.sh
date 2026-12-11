@@ -25,7 +25,7 @@ docker build --platform linux/amd64 --pull=false \
 test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
 test -z "$(git status --porcelain)"
 test "$(docker image inspect -f '{{.Os}}/{{.Architecture}}' "$tag")" = linux/amd64
-for file in server/index.mjs server/billing-operations.mjs server/marketplace-service.mjs scripts/start-dev-vps.mjs; do
+for file in server/index.mjs server/billing-operations.mjs server/marketplace-service.mjs server/dev-auto-invoice-status.mjs scripts/start-dev-vps.mjs; do
   expected="$(git show "$GITHUB_SHA:$file" | sha256sum | cut -d' ' -f1)"
   actual="$(docker run --rm --pull never --network none --read-only \
     --cap-drop ALL --security-opt no-new-privileges --entrypoint sha256sum "$tag" "/app/$file" | cut -d' ' -f1)"

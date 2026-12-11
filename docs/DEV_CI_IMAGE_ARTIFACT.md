@@ -9,7 +9,7 @@ never promote an image from a PR test-merge run.
 ## Evidence
 
 The producer checks the clean CI checkout against GITHUB_SHA, builds a linux/amd64
-image using the existing DEV Dockerfile, and verifies four critical image file
+image using the existing DEV Dockerfile, and verifies five critical image file
 hashes against that checkout. It records the exact commit, run ID, event, image
 daemon image ID, portable config digest, archive digest and unique CI-only image tag.
 The daemon ID is diagnostic and may represent an OCI index; it is not used as
@@ -33,3 +33,22 @@ Compose behavior and rollback. Fail closed on absent/mismatched evidence rather
 than silently falling back to an unverified image. An image manifest is not
 cryptographic attestation of every dependency; trust in the official CI run and
 artifact bytes is still required.
+
+## Official artifact staging candidate (not deployed)
+
+The new \`scripts/stage-dev-ci-image.py\` accepts the exact certified SHA,
+trusted GitHub API run metadata and complete artifact listing, the downloaded
+ZIP, and a fresh output directory. It refuses a failed/incomplete, wrong-source,
+wrong-repository, wrong-workflow, or PR review-only run. It checks the official
+artifact's run association, expiration, published outer size and SHA-256 digest,
+then stages only the two expected regular ZIP members and verifies their inner
+metadata. The caller must obtain those JSON responses directly from authenticated
+GitHub API calls; supplying locally invented metadata is not authorization.
+
+The staging helper does not download, load, tag, run or deploy an image. The
+20 synthetic staging tests and 16 metadata tests cover the acceptance boundary;
+they are not actual official image delivery evidence. Integration with the
+existing VPS deployment script and its Invoice source-pin regressions requires
+separate review. Do not remove the existing local verification path or bypass
+its Invoice, credential-injection, rollback or authorization checks. No live
+service configuration or GitHub credential changes are made by this candidate.

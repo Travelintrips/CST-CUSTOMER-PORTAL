@@ -9,6 +9,8 @@ on:
       - scripts/build-dev-ci-image.sh
       - scripts/verify-dev-ci-image.py
       - scripts/tests/dev-ci-image-metadata.qa.py
+      - scripts/stage-dev-ci-image.py
+      - scripts/tests/dev-ci-image-stage.qa.py
       - Dockerfile.dev-vps
       - .dockerignore
 
@@ -23,6 +25,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Synthetic archive regression
         run: python3 -B scripts/tests/dev-ci-image-metadata.qa.py
+      - name: Synthetic official artifact staging regression
+        run: python3 -B scripts/tests/dev-ci-image-stage.qa.py
       - name: Build and verify portable image
         run: bash scripts/build-dev-ci-image.sh "$RUNNER_TEMP/cst-dev-ci-image"
       - name: Upload PR review-only image
