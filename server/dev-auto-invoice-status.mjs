@@ -38,14 +38,23 @@ export async function readDevAutoInvoiceStatus({ user, dbQuery, env = process.en
        limit 2`,
   );
   const exactOrder = order.rows.length === 1 ? order.rows[0] : null;
-  const ready = actorReady && exactOrder?.invoice_status === "to_invoice";
-  const blockedMessage = !actorReady
-    ? "Sumber AR CST belum diaktifkan melalui jalur DBA yang berwenang."
-    : !exactOrder
-      ? "Dokumen QA #108 tidak cocok dengan identitas pilot."
-      : exactOrder.invoice_status === "invoiced"
-        ? "Invoice QA #108 telah tercatat; tidak perlu diterbitkan ulang."
-        : "Invoice QA #108 tidak dalam status siap diterbitkan.";
+  // This is only a read-only precheck, never a release approval.
+  // An existing invoice number on a to_invoice row is an inconsistency,
+  // not permission to try issuing another invoice.
+  const orderReady = exactOrder?.invoice_status === "to_invoice" &&
+    exactOrder.invoice_number === null;
+  const ready = actorReady && orderReady;
+  const blockedMessage = !exactOrder
+    ? "Dokumen QA #108 tidak cocok dengan identitas pilot."
+    : exactOrder.invoice_status === "invoiced"
+      ? "Invoice QA #108 telah tercatat; tidak perlu diterbitkan ulang."
+      : exactOrder.invoice_status !== "to_invoice"
+        ? "Invoice QA #108 tidak dalam status siap diterbitkan."
+        : exactOrder.invoice_number !== null
+          ? "Nomor invoice sudah tercatat meskipun status masih to_invoice. Periksa rekonsiliasi sebelum penerbitan."
+          : !actorReady
+            ? "Sumber AR CST belum diaktifkan melalui jalur DBA yang berwenang. Login ulang tidak mengaktifkan sumber AR."
+            : null;
   return {
     httpStatus: 200,
     enabled: true,
