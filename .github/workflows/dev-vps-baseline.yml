@@ -60,6 +60,21 @@ jobs:
             index.js
           retention-days: 7
 
+      - name: Validate image metadata verifier with synthetic archives
+        run: python3 -B scripts/tests/dev-ci-image-metadata.qa.py
+      - name: Build and verify portable DEV image on GitHub
+        run: bash scripts/build-dev-ci-image.sh "$RUNNER_TEMP/cst-dev-ci-image"
+      - name: Upload exact-source DEV image (does NOT deploy)
+        uses: actions/upload-artifact@v4
+        with:
+          name: customer-portal-dev-ci-image
+          path: |
+            ${{ runner.temp }}/cst-dev-ci-image/dev-image.tar.gz
+            ${{ runner.temp }}/cst-dev-ci-image/image-provenance.json
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
   certify-dev-vps:
     name: Certify DEV commit for VPS pull
     needs: verify-dev-baseline

@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# CI-only: produce an image archive. No deploy, registry push, or live database.
+set -euo pipefail
+umask 077
+: "${GITHUB_ACTIONS:?CI required}"
+: "${GITHUB_SHA:?CI source SHA required}"
+: "${GITHUB_RUN_ID:?CI run ID required}"
+: "${GITHUB_EVENT_NAME:?CI event required}"
+test "$GITHUB_ACTIONS" = true
+test "$GITHUB_REPOSITORY" = Travelintrips/CST-CUSTOMER-PORTAL
+[[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+[[ "$GITHUB_RUN_ID" =~ ^[0-9]+$ ]]
+test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+test -z "$(git status --porcelain)"
+test "$(uname -m)" = x86_64
+out="${1:?absolute output directory required}"
+[[ "$out" = /* ]]
+test ! -e "$out"
+mkdir -p "$out"
+tag="cst-customer-portal-dev:ci-$GITHUB_SHA"
+docker build --platform linux/amd64 --pull=false \
+  --build-arg DEV_RELEASE_SHA="$GITHUB_SHA" \
+  --label org.opencontainers.image.revision="$GITHUB_SHA" \
+  -f Dockerfile.dev-vps -t "$tag" .
+test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+test -z "$(git status --porcelain)"
+test "$(docker image inspect -f '{{.Os}}/{{.Architecture}}' "$tag")" = linux/amd64
+for file in server/index.mjs server/billing-operations.mjs server/marketplace-service.mjs scripts/start-dev-vps.mjs; do
+  expected="$(git show "$GITHUB_SHA:$file" | sha256sum | cut -d' ' -f1)"
+  actual="$(docker run --rm --pull never --network none --read-only \
+    --cap-drop ALL --security-opt no-new-privileges --entrypoint sha256sum "$tag" "/app/$file" | cut -d' ' -f1)"
+  test "$actual" = "$expected"
+done
+image_id="$(docker image inspect -f '{{.Id}}' "$tag")"
+docker save "$tag" | gzip -1 > "$out/dev-image.tar.gz"
+python3 - "$out" "$tag" "$image_id" <<'PY'
+import hashlib,json,os,sys
+from pathlib import Path
+out=Path(sys.argv[1])
+with (out/"dev-image.tar.gz").open("rb") as f:
+    sha=hashlib.file_digest(f,"sha256").hexdigest()
+m={"schema":1,"repository":os.environ["GITHUB_REPOSITORY"],
+   "sourceSha":os.environ["GITHUB_SHA"],"runId":os.environ["GITHUB_RUN_ID"],
+   "event":os.environ["GITHUB_EVENT_NAME"],"platform":"linux/amd64",
+   "tag":sys.argv[2],"imageId":sys.argv[3],"archiveSha256":sha}
+(out/"image-provenance.json").write_text(json.dumps(m,indent=2)+"\n")
+PY
+python3 scripts/verify-dev-ci-image.py --directory "$out" --source-sha "$GITHUB_SHA" \
+  --run-id "$GITHUB_RUN_ID" --event "$GITHUB_EVENT_NAME"
