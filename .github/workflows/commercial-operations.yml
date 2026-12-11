@@ -19,21 +19,36 @@ jobs:
           set -euo pipefail
           base="https://cstlogistic.co.id"
 
-          health_code="$(curl --silent --show-error --output /tmp/health.json --write-out '%{http_code}' --max-time 15 "$base/api/healthz")"
-          ready_code="$(curl --silent --show-error --output /tmp/ready.json --write-out '%{http_code}' --max-time 15 "$base/api/readyz")"
-          caps_code="$(curl --silent --show-error --output /tmp/caps.json --write-out '%{http_code}' --max-time 15 "$base/api/portal/auth/capabilities")"
-          home_code="$(curl --silent --show-error --output /tmp/home.html --write-out '%{http_code}' --max-time 15 "$base/")"
-
-          test "$health_code" = "200"
-          test "$ready_code" = "200"
-          test "$caps_code" = "200"
-          test "$home_code" = "200"
+          probe() {
+            local name="$1" url="$2" output="$3" code rc
+            if code="$(curl --silent --show-error --output "$output" --write-out '%{http_code}' --max-time 15 "$url")"; then
+              printf 'probe=%s http=%s\n' "$name" "$code"
+              test "$code" = "200"
+            else
+              rc=$?
+              printf 'probe=%s transport-error=%s\n' "$name" "$rc" >&2
+              return "$rc"
+            fi
+          }
+          probe health "$base/api/healthz" /tmp/health.json
+          probe readiness "$base/api/readyz" /tmp/ready.json
+          probe auth "$base/api/portal/auth/capabilities" /tmp/caps.json
+          probe homepage "$base/" /tmp/home.html
 
           node - <<'NODE'
           const fs = require("fs");
-          const health = JSON.parse(fs.readFileSync("/tmp/health.json", "utf8"));
-          const ready = JSON.parse(fs.readFileSync("/tmp/ready.json", "utf8"));
-          const caps = JSON.parse(fs.readFileSync("/tmp/caps.json", "utf8"));
+          function readJson(name, path) {
+            try {
+              const value = JSON.parse(fs.readFileSync(path, "utf8"));
+              if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error();
+              return value;
+            } catch {
+              throw new Error(name + ": invalid JSON response");
+            }
+          }
+          const health = readJson("health", "/tmp/health.json");
+          const ready = readJson("readiness", "/tmp/ready.json");
+          const caps = readJson("auth", "/tmp/caps.json");
           if (health.status !== "ok") throw new Error("healthz not ok");
           if (ready.status !== "ready" || ready.database !== "connected") throw new Error("readyz not ready");
           if (caps.google !== true) throw new Error("Google auth unavailable");
@@ -42,4 +57,26 @@ jobs:
           NODE
 
           grep -Fqi '<!doctype html>' /tmp/home.html
-          echo "Commercial production monitor PASS"
+          echo "Commercial production availability PASS"
+
+  release-consistency-check:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify production release independently of availability
+        shell: bash
+        run: |
+          set -euo pipefail
+          if code="$(curl --silent --show-error --max-time 15 \
+            --output /tmp/commercial-release.json --write-out '%{http_code}' \
+            https://cstlogistic.co.id/api/portal/release-info)"; then
+            printf 'probe=release-marker http=%s\n' "$code"
+            test "$code" = "200"
+          else
+            rc=$?
+            printf 'probe=release-marker transport-error=%s\n' "$rc" >&2
+            exit "$rc"
+          fi
+          node scripts/check-commercial-release.mjs /tmp/commercial-release.json
