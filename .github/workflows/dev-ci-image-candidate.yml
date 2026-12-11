@@ -13,6 +13,10 @@ on:
       - scripts/tests/dev-ci-image-stage.qa.py
       - scripts/fetch-dev-ci-image.py
       - scripts/tests/dev-ci-image-fetch.qa.py
+      - scripts/verify-loaded-dev-ci-image.py
+      - scripts/prepare-dev-ci-image-candidate.sh
+      - scripts/deploy-certified-vps.sh
+      - scripts/tests/dev-ci-image-loaded.qa.py
       - Dockerfile.dev-vps
       - .dockerignore
 
@@ -31,6 +35,10 @@ jobs:
         run: python3 -B scripts/tests/dev-ci-image-stage.qa.py
       - name: Synthetic authenticated image delivery regression
         run: python3 -B scripts/tests/dev-ci-image-fetch.qa.py
+      - name: Synthetic loaded image and deployment choice regression
+        run: python3 -B scripts/tests/dev-ci-image-loaded.qa.py
+      - name: Preserve original Invoice deployment source contract
+        run: bash scripts/tests/customer-invoice-v2-source-pin.qa.sh
       - name: Build and verify portable image
         run: bash scripts/build-dev-ci-image.sh "$RUNNER_TEMP/cst-dev-ci-image"
       - name: Upload PR review-only image

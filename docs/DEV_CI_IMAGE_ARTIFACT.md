@@ -66,3 +66,31 @@ fixtures. This helper does not load, tag or start a Docker image, modify live
 configuration, change any Invoice guard, or replace the active deployment script.
 No additional credentials are provisioned. Actual deployment integration remains
 subject to review and the official staging image being available.
+
+## Optional delivery integration (candidate; OFF by default)
+
+The deployer source now has one explicit DEV-only choice, `CST_DEV_CI_IMAGE_DELIVERY`.
+Unset/false retains the existing local Docker build. True calls the official
+artifact fetcher and prepares a verified candidate without building locally.
+Invalid settings or missing/mismatched official archives fail closed; a failed
+CI-image delivery never silently falls back to the local build.
+
+Only the Docker build is replaced. Existing VPS installation, typecheck,
+application regressions, exact checkout, Invoice source pin, Compose preflight,
+private credential injection, health checks and rollback remain unchanged.
+The prepared image must match the verified archive's portable rootfs layer IDs,
+runtime configuration and five exact source files. A daemon manifest/index ID
+is not treated as the portable configuration digest. All service mutations
+remain in the original deployer. No review-only image may be deployed.
+
+The hosted CI producer also removes its unique temporary build tag and reloads
+the archive on the ephemeral runner, then checks the loaded image. This is a
+real image round-trip, not a live VPS release. Eleven new synthetic tests cover
+loaded configuration and deploy-branch selection. The original Invoice source
+pin tests are retained unmodified and rerun.
+
+Operational enablement requires a reviewed, certified release, a successful
+exact-SHA official staging image and authenticated delivery verification. The
+existing live environment and timer remain unchanged by this source candidate.
+No writer activation, finance approval, credentials or PROD deployment is part
+of this work. Do not interpret a CI-image success as Issue238 QA or invoice PASS.

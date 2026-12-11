@@ -66,6 +66,10 @@ jobs:
         run: python3 -B scripts/tests/dev-ci-image-stage.qa.py
       - name: Validate authenticated image delivery with synthetic metadata
         run: python3 -B scripts/tests/dev-ci-image-fetch.qa.py
+      - name: Validate loaded image and preserve original deployment contract
+        run: |
+          python3 -B scripts/tests/dev-ci-image-loaded.qa.py
+          bash scripts/tests/customer-invoice-v2-source-pin.qa.sh
       - name: Build and verify portable DEV image on GitHub
         run: bash scripts/build-dev-ci-image.sh "$RUNNER_TEMP/cst-dev-ci-image"
       - name: Upload exact-source DEV image (does NOT deploy)

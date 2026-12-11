@@ -55,3 +55,14 @@ m={"schema":1,"repository":os.environ["GITHUB_REPOSITORY"],
 PY
 python3 scripts/verify-dev-ci-image.py --directory "$out" --source-sha "$GITHUB_SHA" \
   --run-id "$GITHUB_RUN_ID" --event "$GITHUB_EVENT_NAME"
+
+# Exercise the actual exported archive on the ephemeral hosted CI daemon.
+# The producer has already established exact checkout and GitHub CI identity.
+docker image rm "$tag" >/dev/null
+if docker image inspect "$tag" >/dev/null 2>&1; then
+  echo "CI round-trip requires the original image tag to be absent" >&2
+  exit 1
+fi
+docker image load --platform linux/amd64 --input "$out/dev-image.tar.gz" >/dev/null
+python3 -B scripts/verify-loaded-dev-ci-image.py --directory "$out" --source-sha "$GITHUB_SHA"
+echo "PASS_CI_IMAGE_ROUNDTRIP"
