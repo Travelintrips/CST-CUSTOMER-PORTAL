@@ -36,7 +36,7 @@ artifact bytes is still required.
 
 ## Official artifact staging candidate (not deployed)
 
-The new \`scripts/stage-dev-ci-image.py\` accepts the exact certified SHA,
+The new `scripts/stage-dev-ci-image.py` accepts the exact certified SHA,
 trusted GitHub API run metadata and complete artifact listing, the downloaded
 ZIP, and a fresh output directory. It refuses a failed/incomplete, wrong-source,
 wrong-repository, wrong-workflow, or PR review-only run. It checks the official
@@ -52,3 +52,17 @@ existing VPS deployment script and its Invoice source-pin regressions requires
 separate review. Do not remove the existing local verification path or bypass
 its Invoice, credential-injection, rollback or authorization checks. No live
 service configuration or GitHub credential changes are made by this candidate.
+
+## Read-only delivery helper
+
+The fetch-dev-ci-image.py helper uses the existing GitHub CLI authentication
+to fetch exact certified-ref, official staging workflow run and artifact metadata,
+then download and verify the official artifact ZIP into a new private directory.
+It selects the newest successful official run for the requested SHA. It refuses
+missing, expired or mismatched artifacts rather than accepting older or PR
+review-only artifacts, and rechecks the certified ref before publishing the
+verified directory. The 10 delivery regression tests use synthetic API and ZIP
+fixtures. This helper does not load, tag or start a Docker image, modify live
+configuration, change any Invoice guard, or replace the active deployment script.
+No additional credentials are provisioned. Actual deployment integration remains
+subject to review and the official staging image being available.

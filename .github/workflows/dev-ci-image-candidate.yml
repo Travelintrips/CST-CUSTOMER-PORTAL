@@ -11,6 +11,8 @@ on:
       - scripts/tests/dev-ci-image-metadata.qa.py
       - scripts/stage-dev-ci-image.py
       - scripts/tests/dev-ci-image-stage.qa.py
+      - scripts/fetch-dev-ci-image.py
+      - scripts/tests/dev-ci-image-fetch.qa.py
       - Dockerfile.dev-vps
       - .dockerignore
 
@@ -27,6 +29,8 @@ jobs:
         run: python3 -B scripts/tests/dev-ci-image-metadata.qa.py
       - name: Synthetic official artifact staging regression
         run: python3 -B scripts/tests/dev-ci-image-stage.qa.py
+      - name: Synthetic authenticated image delivery regression
+        run: python3 -B scripts/tests/dev-ci-image-fetch.qa.py
       - name: Build and verify portable image
         run: bash scripts/build-dev-ci-image.sh "$RUNNER_TEMP/cst-dev-ci-image"
       - name: Upload PR review-only image
