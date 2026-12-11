@@ -66,6 +66,8 @@ jobs:
         run: python3 -B scripts/tests/dev-ci-image-stage.qa.py
       - name: Validate authenticated image delivery with synthetic metadata
         run: python3 -B scripts/tests/dev-ci-image-fetch.qa.py
+      - name: Validate resumable artifact transfer
+        run: python3 -B scripts/tests/dev-ci-image-transfer.qa.py
       - name: Validate loaded image and preserve original deployment contract
         run: |
           python3 -B scripts/tests/dev-ci-image-loaded.qa.py

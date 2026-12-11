@@ -42,8 +42,8 @@ class FetchTest(unittest.TestCase):
             return self.f.artifacts
         raise AssertionError("unexpected endpoint")
 
-    def download(self, artifact_id, destination):
-        self.downloads.append(artifact_id)
+    def download(self, artifact, destination):
+        self.downloads.append(artifact["id"])
         shutil.copyfile(self.f.archive, destination)
 
     def fetch(self):

@@ -29,12 +29,14 @@ def gh_json(endpoint):
     return json.loads(response.stdout)
 
 
-def gh_download(artifact_id, destination):
-    with destination.open("xb") as output:
-        subprocess.run(
-            ["gh", "api", "--hostname", "github.com", "--method", "GET",
-             PREFIX + "/actions/artifacts/" + str(artifact_id) + "/zip"],
-            stdout=output, stderr=subprocess.DEVNULL, check=True, timeout=240)
+transfer_spec = importlib.util.spec_from_file_location(
+    "image_transfer", Path(__file__).with_name("dev-ci-image-transfer.py"))
+image_transfer = importlib.util.module_from_spec(transfer_spec)
+transfer_spec.loader.exec_module(image_transfer)
+
+
+def gh_download(artifact, destination):
+    return image_transfer.download(artifact, destination)
 
 
 def fetch(source_sha, output, *, api=gh_json, download=gh_download):
@@ -76,7 +78,7 @@ def fetch(source_sha, output, *, api=gh_json, download=gh_download):
     with tempfile.TemporaryDirectory(prefix=".fetch-dev-ci-image-", dir=output.parent) as temp:
         root = Path(temp)
         archive = root / "download.zip"
-        download(artifact["id"], archive)
+        download(artifact, archive)
         staged = root / "verified"
         result = stage_image.stage(run, artifacts, source_sha, archive, staged)
         assert_certified()
