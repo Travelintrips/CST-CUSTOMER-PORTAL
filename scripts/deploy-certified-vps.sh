@@ -212,7 +212,20 @@ CI=true pnpm install --frozen-lockfile --network-concurrency=2 >/dev/null
 pnpm typecheck >/dev/null
 CI=true APP_ENV=development NODE_ENV=test SESSION_SECRET=customer-portal-vps-ci-check-secret-32 SUPABASE_DATABASE_URL_DEV=postgresql://ci:ci@127.0.0.1:5432/ci pnpm exec vitest run --maxWorkers=1 --no-file-parallelism >/dev/null
 assert_exact_certified_checkout
-nice -n 15 ionice -c3 timeout 240 docker build --pull=false -f Dockerfile.dev-vps --build-arg DEV_RELEASE_SHA="$certified_sha" -t cst-customer-portal-dev:candidate . >/dev/null
+# Keep the existing local verification gates for both delivery modes. The
+# CI-image option replaces only the Docker build, not Invoice or rollback QA.
+case "${CST_DEV_CI_IMAGE_DELIVERY:-false}" in
+  true)
+    bash scripts/prepare-dev-ci-image-candidate.sh "$certified_sha"
+    ;;
+  false)
+    nice -n 15 ionice -c3 timeout 240 docker build --pull=false -f Dockerfile.dev-vps --build-arg DEV_RELEASE_SHA="$certified_sha" -t cst-customer-portal-dev:candidate . >/dev/null
+    ;;
+  *)
+    echo "[dev-deploy] Invalid CI image delivery setting; refusing" >&2
+    exit 1
+    ;;
+esac
 assert_exact_certified_checkout
 assert_certified_invoice_handler candidate
 

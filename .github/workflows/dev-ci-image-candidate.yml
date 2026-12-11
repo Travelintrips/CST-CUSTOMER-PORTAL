@@ -1,0 +1,53 @@
+name: DEV CI image candidate (review only)
+
+on:
+  pull_request:
+    branches: [dev-vps-certified]
+    paths:
+      - .github/workflows/dev-ci-image-candidate.yml
+      - .github/workflows/dev-vps-baseline.yml
+      - scripts/build-dev-ci-image.sh
+      - scripts/verify-dev-ci-image.py
+      - scripts/tests/dev-ci-image-metadata.qa.py
+      - scripts/stage-dev-ci-image.py
+      - scripts/tests/dev-ci-image-stage.qa.py
+      - scripts/fetch-dev-ci-image.py
+      - scripts/tests/dev-ci-image-fetch.qa.py
+      - scripts/verify-loaded-dev-ci-image.py
+      - scripts/prepare-dev-ci-image-candidate.sh
+      - scripts/deploy-certified-vps.sh
+      - scripts/tests/dev-ci-image-loaded.qa.py
+      - Dockerfile.dev-vps
+      - .dockerignore
+
+permissions:
+  contents: read
+
+jobs:
+  verify-image-candidate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Synthetic archive regression
+        run: python3 -B scripts/tests/dev-ci-image-metadata.qa.py
+      - name: Synthetic official artifact staging regression
+        run: python3 -B scripts/tests/dev-ci-image-stage.qa.py
+      - name: Synthetic authenticated image delivery regression
+        run: python3 -B scripts/tests/dev-ci-image-fetch.qa.py
+      - name: Synthetic loaded image and deployment choice regression
+        run: python3 -B scripts/tests/dev-ci-image-loaded.qa.py
+      - name: Preserve original Invoice deployment source contract
+        run: bash scripts/tests/customer-invoice-v2-source-pin.qa.sh
+      - name: Build and verify portable image
+        run: bash scripts/build-dev-ci-image.sh "$RUNNER_TEMP/cst-dev-ci-image"
+      - name: Upload PR review-only image
+        uses: actions/upload-artifact@v4
+        with:
+          name: customer-portal-dev-image-review-only
+          path: |
+            ${{ runner.temp }}/cst-dev-ci-image/dev-image.tar.gz
+            ${{ runner.temp }}/cst-dev-ci-image/image-provenance.json
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
