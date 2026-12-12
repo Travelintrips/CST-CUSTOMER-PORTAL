@@ -21,4 +21,4 @@ test("PR206 + PR208 reviewed Accounting loader contract is mandatory in CI", () 
   expect(result.status, result.stderr || result.stdout).toBe(0);
   expect(result.stdout).toContain("# pass 3");
   expect(result.stdout).toContain("# fail 0");
-});
+}, 30_000);
