@@ -18,8 +18,26 @@ function fmtIdr(n: number) {
   return "Rp " + Math.round(n).toLocaleString("id-ID");
 }
 
+// Keep the existing upload contract aligned with the server's document limits.
+const MAX_PROOF_BYTES = 5 * 1024 * 1024;
+const PROOF_MIME_TYPES = new Set(["application/pdf", "image/jpeg", "image/png"]);
+
+function validateProofFile(file: File): string | null {
+  if (!PROOF_MIME_TYPES.has(file.type.toLowerCase())) {
+    return "Tipe file tidak didukung. Gunakan PDF, JPG, atau PNG.";
+  }
+  if (file.size <= 0 || file.size > MAX_PROOF_BYTES) {
+    return "Ukuran file harus lebih dari 0 dan maksimal 5 MB.";
+  }
+  return null;
+}
+
 export default function PaymentProofPage() {
   const { token } = useParams<{ token: string }>();
+  return <PaymentProofForm key={token ?? ""} token={token} />;
+}
+
+function PaymentProofForm({ token }: { token?: string }) {
 
   const [invoice, setInvoice] = useState<InvoiceInfo | null>(null);
   const [loading, setLoading] = useState(true);
@@ -32,22 +50,33 @@ export default function PaymentProofPage() {
   const [submitError, setSubmitError] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const submittingRef = useRef(false);
 
   useEffect(() => {
     if (!token) { setError("Token tidak valid."); setLoading(false); return; }
-    fetch(`/api/payment-proof/${token}`)
+    const controller = new AbortController();
+    fetch(`/api/payment-proof/${token}`, { signal: controller.signal, cache: "no-store" })
       .then(async (r) => {
-        const d = await r.json() as { ok?: boolean; invoice?: InvoiceInfo; error?: string };
-        if (!r.ok || !d.ok) throw new Error(d.error ?? "Link tidak ditemukan.");
-        setInvoice(d.invoice!);
+        const d = await r.json().catch(() => null) as { ok?: boolean; invoice?: InvoiceInfo; error?: string } | null;
+        if (!r.ok || !d?.ok || !d.invoice) throw new Error(d?.error ?? "Link tidak ditemukan.");
+        if (!controller.signal.aborted) setInvoice(d.invoice);
       })
-      .catch((e: unknown) => setError(e instanceof Error ? e.message : "Terjadi kesalahan."))
-      .finally(() => setLoading(false));
+      .catch((e: unknown) => {
+        if (!controller.signal.aborted) setError(e instanceof Error ? e.message : "Terjadi kesalahan.");
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoading(false);
+      });
+    return () => controller.abort();
   }, [token]);
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
+    if (submittingRef.current || !token || !invoice || submitted || invoice.proofUrl || invoice.proofUploadedAt) return;
     if (!file) { setSubmitError("Pilih file terlebih dahulu."); return; }
+    const validationError = validateProofFile(file);
+    if (validationError) { setSubmitError(validationError); return; }
+    submittingRef.current = true;
     setSubmitting(true);
     setSubmitError(null);
     try {
@@ -55,12 +84,13 @@ export default function PaymentProofPage() {
       fd.append("file", file);
       if (remarks.trim()) fd.append("remarks", remarks.trim());
       const r = await fetch(`/api/payment-proof/${token}/upload`, { method: "POST", body: fd });
-      const d = await r.json() as { ok?: boolean; error?: string };
-      if (!r.ok || !d.ok) throw new Error(d.error ?? "Upload gagal.");
+      const d = await r.json().catch(() => null) as { ok?: boolean; error?: string } | null;
+      if (!r.ok || !d?.ok) throw new Error(d?.error ?? "Upload gagal.");
       setSubmitted(true);
     } catch (err) {
       setSubmitError(err instanceof Error ? err.message : "Upload gagal.");
     } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
   }
@@ -85,7 +115,7 @@ export default function PaymentProofPage() {
     );
   }
 
-  if (submitted || invoice?.proofUrl) {
+  if (submitted || invoice?.proofUrl || invoice?.proofUploadedAt) {
     return (
       <div className="min-h-screen bg-slate-50 flex items-center justify-center p-4">
         <div className="bg-white rounded-2xl shadow-md p-8 max-w-md w-full text-center">
@@ -157,7 +187,7 @@ export default function PaymentProofPage() {
             </label>
             <div
               className="border-2 border-dashed border-slate-200 rounded-xl p-5 text-center cursor-pointer hover:border-blue-400 hover:bg-blue-50 transition-colors"
-              onClick={() => fileInputRef.current?.click()}
+              onClick={() => { if (!submittingRef.current) fileInputRef.current?.click(); }}
             >
               {file ? (
                 <div>
@@ -169,7 +199,7 @@ export default function PaymentProofPage() {
                 <div>
                   <p className="text-3xl mb-2">📎</p>
                   <p className="text-sm text-slate-600 font-medium">Klik untuk pilih file</p>
-                  <p className="text-xs text-slate-400 mt-1">PDF, JPG, PNG — maks. 10 MB</p>
+                  <p className="text-xs text-slate-400 mt-1">PDF, JPG, PNG — maks. 5 MB</p>
                 </div>
               )}
             </div>
@@ -178,10 +208,14 @@ export default function PaymentProofPage() {
               type="file"
               accept=".pdf,.jpg,.jpeg,.png"
               className="hidden"
+              disabled={submitting}
               onChange={(e) => {
+                if (submittingRef.current) return;
                 const f = e.target.files?.[0] ?? null;
-                setFile(f);
-                setSubmitError(null);
+                const validationError = f ? validateProofFile(f) : null;
+                setFile(validationError ? null : f);
+                setSubmitError(validationError);
+                if (validationError) e.target.value = "";
               }}
             />
           </div>
@@ -192,6 +226,7 @@ export default function PaymentProofPage() {
             </label>
             <textarea
               value={remarks}
+              disabled={submitting}
               onChange={(e) => setRemarks(e.target.value)}
               rows={3}
               maxLength={500}
