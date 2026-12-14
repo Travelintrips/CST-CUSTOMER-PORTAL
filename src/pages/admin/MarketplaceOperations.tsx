@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { getAuthHeaders } from "@/lib/auth";
+import { requiresInternalVendorAssignment } from "@/lib/internal-vendor-quote-readiness";
 import { InternalVendorQuoteDevForm } from "@/components/admin/InternalVendorQuoteDevForm";
 import { InternalVendorPoAcceptDevForm } from "@/components/admin/InternalVendorPoAcceptDevForm";
 import { useToast } from "@/hooks/use-toast";
@@ -35,6 +36,8 @@ type Quote = {
   id: number;
   vendorName?: string | null;
   isInternalVendor?: boolean;
+  hasVendorPhone?: boolean;
+  hasActiveVendorAccount?: boolean;
   status: string;
   quoteId?: number;
   vendorId?: number;
@@ -699,7 +702,17 @@ export function MarketplaceOperationsTab() {
                   <p className="text-sm font-semibold">Vendor quotes</p>
                   {quotes.length === 0 ? <p className="text-sm text-slate-500">Belum ada quote vendor.</p> : quotes.map((quote) => (
                     <button key={quote.id} onClick={() => void selectQuote(quote)} className={`flex w-full items-center justify-between rounded-md border p-2 text-left ${selectedQuote?.id === quote.id ? "border-indigo-500 bg-indigo-50" : ""}`}>
-                      <span><span className="font-medium">{quote.vendorName || `Quote #${quote.id}`}</span><span className="ml-2 text-xs text-slate-500">#{quote.id}</span></span><StatusBadge value={quote.status} />
+                      <span>
+                        <span className="font-medium">{quote.vendorName || `Quote #${quote.id}`}</span>
+                        <span className="ml-2 text-xs text-slate-500">#{quote.id}</span>
+                        {requiresInternalVendorAssignment(quote) && (
+                          <span className="mt-1 block max-w-md text-left text-xs text-amber-700">
+                            Vendor internal belum memiliki nomor kontak atau akun Vendor Portal aktif.
+                            Periksa penanggung jawab quotation. Status undangan belum membuktikan pengiriman.
+                          </span>
+                        )}
+                      </span>
+                      <StatusBadge value={quote.status} />
                     </button>
                   ))}
                 </div>
