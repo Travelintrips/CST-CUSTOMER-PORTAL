@@ -1,16 +1,10 @@
 import crypto from "node:crypto";
 import { pool, query } from "./db.mjs";
 import { resolveCustomerPortalFonnteToken } from "./fonnte-config.mjs";
+import { normalizeWhatsAppPhone } from "./wa-phone.mjs";
+export { normalizeWhatsAppPhone } from "./wa-phone.mjs";
 
 const clean = (v) => typeof v === "string" ? v.trim() : "";
-export function normalizeWhatsAppPhone(value) {
-  const raw = clean(value).replace(/[^0-9]/g, "");
-  if (!raw) return null;
-  if (raw.startsWith("62")) return raw;
-  if (raw.startsWith("0")) return `62${raw.slice(1)}`;
-  if (raw.startsWith("8")) return `62${raw}`;
-  return raw;
-}
 
 async function resolveCustomerPortalGatewayToken() {
   const result = await query("select value from public.app_config where key='WATI_API_TOKEN' limit 1");
@@ -43,18 +37,20 @@ export async function sendGatewayMessage({ phone, message }) {
   } finally { clearTimeout(timeout); }
 }
 
-export async function sendFonnteMessage({ phone, message }) {
+// For high-trust DEV vendor invitations, the exact provider token used for
+// /device verification must also be used for /send. Never re-resolve it here.
+export async function sendFonnteMessageWithToken({ phone, message, token, fetchFn = fetch }) {
   const target = normalizeWhatsAppPhone(phone), body = clean(message);
-  const token = await resolveCustomerPortalFonnteToken();
+  const authorizedToken = clean(token);
   if (!target || !body) throw new Error("Nomor WhatsApp dan pesan wajib tersedia.");
-  if (!token) throw new Error("CUSTOMER_PORTAL_FONNTE_TOKEN belum dikonfigurasi.");
+  if (!authorizedToken) throw new Error("CUSTOMER_PORTAL_FONNTE_TOKEN belum dikonfigurasi.");
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 10000);
   try {
     const form = new URLSearchParams({ target, message: body });
-    const response = await fetch("https://api.fonnte.com/send", {
+    const response = await fetchFn("https://api.fonnte.com/send", {
       method: "POST",
-      headers: { Authorization: token, "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
+      headers: { Authorization: authorizedToken, "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
       body: form,
       signal: controller.signal,
     });
@@ -62,6 +58,13 @@ export async function sendFonnteMessage({ phone, message }) {
     if (!response.ok || payload?.status !== true) throw new Error(clean(payload?.reason) || `Fonnte HTTP ${response.status}`);
     return payload;
   } finally { clearTimeout(timeout); }
+}
+
+// Existing callers retain their normal, independently resolved sender token.
+// The restricted DEV invitation path uses sendFonnteMessageWithToken instead.
+export async function sendFonnteMessage({ phone, message }) {
+  const token = await resolveCustomerPortalFonnteToken();
+  return sendFonnteMessageWithToken({ phone, message, token });
 }
 
 function marketplaceMessage(row) {
@@ -96,6 +99,7 @@ export async function getMarketplaceWhatsAppQueueStats() {
   const result = await query(
     `select
        count(*) filter (where channel='whatsapp' and status='pending')::int as pending,
+       count(*) filter (where channel='whatsapp' and status='queued')::int as queued,
        count(*) filter (where channel='whatsapp' and status='sending')::int as sending,
        count(*) filter (where channel='whatsapp' and status in ('failed','retrying'))::int as retrying,
        count(*) filter (where channel='whatsapp' and status='exhausted')::int as exhausted,
@@ -115,11 +119,16 @@ export async function getMarketplaceWhatsAppQueueStats() {
   );
   const row = result.rows[0] ?? {};
   const configured = Boolean(await resolveCustomerPortalFonnteToken());
-  const workerEnabled = process.env.CUSTOMER_PORTAL_WA_WORKER_ENABLED !== "false";
+  // Match server/index.mjs::startWorkers(): DEV never starts the legacy
+  // automatic queue worker, regardless of whether its flag is unset.
+  const appEnv = process.env.APP_ENV ?? process.env.NODE_ENV ?? "development";
+  const workerEnabled = (appEnv === "production" || process.env.NODE_ENV === "production")
+    && process.env.CUSTOMER_PORTAL_WA_WORKER_ENABLED !== "false";
   return {
     configured,
     workerEnabled,
     pending: Number(row.pending ?? 0),
+    queued: Number(row.queued ?? 0),
     sending: Number(row.sending ?? 0),
     retrying: Number(row.retrying ?? 0),
     exhausted: Number(row.exhausted ?? 0),

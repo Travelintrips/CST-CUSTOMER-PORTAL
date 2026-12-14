@@ -8,6 +8,10 @@ import {
 import { handleAdminOperations, handlePortalOperations } from "./marketplace-operations.mjs";
 import { assertDevCorporatePoAffiliation } from "./corporate-po-affiliation-gate.mjs";
 import { uploadMarketplacePod, signedMarketplacePodUrl } from "./storage.mjs";
+import { normalizeVendorQuoteSubmission, persistVendorQuoteSubmission, submitInternalVendorQuote } from "./vendor-quote-submission.mjs";
+import { loadInternalVendorQuoteDraft } from "./internal-vendor-quote-draft.mjs";
+import { loadInternalVendorPoAcceptance } from "./internal-vendor-po-accept.mjs";
+import { acceptVendorPurchaseOrder } from "./vendor-po-acceptance.mjs";
 
 const RFQ_TERMINAL = new Set(["awarded", "cancelled", "expired"]);
 const QUOTE_TERMINAL = new Set(["selected", "rejected", "expired", "withdrawn"]);
@@ -195,11 +199,14 @@ function mapRfq(row) {
 }
 
 async function writeEvent(db, data, key = null) {
+  const baseActor = actor(data.user, data.actorType ?? "admin");
   const event = {
     rfqId: data.rfqId ?? null,
     quoteId: data.quoteId ?? null,
     poId: data.poId ?? null,
-    ...actor(data.user, data.actorType ?? "admin"),
+    actorType: data.actorType ?? baseActor.actorType,
+    actorId: data.actorId ?? baseActor.actorId,
+    actorName: data.actorName ?? baseActor.actorName,
   };
   const activity = await db(
     `insert into public.activity_logs
@@ -857,7 +864,7 @@ async function handleVendorQuote(request, response, pathname, body) {
   if (!match || match[1].length > 200) return false;
   const tokenValue = match[1];
   const loadQuote = async (db, forUpdate = false) => (await db(
-    `select q.*, r.rfq_number, r.status as rfq_status, r.buyer_name, r.buyer_company,
+    `select q.*, to_char(q.quotation_date,'YYYY-MM-DD') as quotation_date_text, r.rfq_number, r.status as rfq_status, r.buyer_name, r.buyer_company,
             r.notes as rfq_notes, r.delivery_address, r.required_delivery_date,
             r.destination_place_id, r.destination_lat, r.destination_lng,
             s.id as supplier_id, s.name as supplier_name, s.phone as supplier_phone, s.contact_email as supplier_email
@@ -876,7 +883,7 @@ async function handleVendorQuote(request, response, pathname, body) {
     const lines = await rfqLines(query, quote.rfq_id);
     const details = await quoteDetail(query, quote.id);
     response._sendJson(200, { ok: true, data: {
-      quote: { ...details, id: Number(quote.id), rfqId: Number(quote.rfq_id), vendorId: Number(quote.vendor_id), status: quote.status === "invited" ? "opened" : quote.status, validUntil: quote.valid_until, openedAt: quote.opened_at, submittedAt: quote.submitted_at, quotationNumber: quote.quotation_number, quotationDate: quote.quotation_date, paymentTerms: quote.payment_terms, paymentTermCode: quote.payment_term_code ?? normalizePaymentTerm(quote.payment_terms), paymentDpPercent: quote.payment_dp_percent == null ? null : Number(quote.payment_dp_percent), incoterm: quote.incoterm, deliveryLocation: quote.delivery_location, notes: quote.notes, requoteNotes: quote.requote_notes, requoteDeadline: quote.requote_deadline, requoteRound: quote.requote_round },
+      quote: { ...details, id: Number(quote.id), rfqId: Number(quote.rfq_id), vendorId: Number(quote.vendor_id), status: quote.status === "invited" ? "opened" : quote.status, validUntil: quote.valid_until, openedAt: quote.opened_at, submittedAt: quote.submitted_at, quotationNumber: quote.quotation_number, quotationDate: quote.quotation_date_text ?? null, paymentTerms: quote.payment_terms, paymentTermCode: quote.payment_term_code ?? normalizePaymentTerm(quote.payment_terms), paymentDpPercent: quote.payment_dp_percent == null ? null : Number(quote.payment_dp_percent), incoterm: quote.incoterm, deliveryLocation: quote.delivery_location, notes: quote.notes, requoteNotes: quote.requote_notes, requoteDeadline: quote.requote_deadline, requoteRound: quote.requote_round },
       vendor: { id: Number(quote.supplier_id), name: quote.supplier_name, phone: quote.supplier_phone, email: quote.supplier_email },
       rfq: { id: Number(quote.rfq_id), rfqNumber: quote.rfq_number, status: quote.rfq_status, buyerName: quote.buyer_name, buyerCompany: quote.buyer_company, notes: quote.rfq_notes, deliveryAddress: quote.delivery_address, destinationPlaceId: quote.destination_place_id, destinationLat: quote.destination_lat, destinationLng: quote.destination_lng, requiredDeliveryDate: quote.required_delivery_date, createdAt: quote.created_at },
       rfqLines: lines, quoteLines: details?.lines ?? [], meta: { canEdit: ["invited", "opened", "requote_requested"].includes(quote.status), canSubmit: ["invited", "opened", "requote_requested"].includes(quote.status), allowedCurrencies: ["IDR"] },
@@ -884,31 +891,27 @@ async function handleVendorQuote(request, response, pathname, body) {
     return true;
   }
   if (request.method !== "POST" || !match[2]) return false;
-  const lines = Array.isArray(body.lines) ? body.lines : [];
-  if (!lines.length) fail(400, "Line quotation wajib diisi.");
-  const requestedPaymentTerm = normalizePaymentTerm(body.paymentTerms);
-  const requestedDpPercent = requestedPaymentTerm === "dp_after_receipt"
-    ? (normalizeDpPercent(body.paymentDpPercent) ?? dpPercentFromTerm(body.paymentTerms))
-    : null;
-  if (match[2] === "submit" && !requestedPaymentTerm) {
-    fail(400, "Syarat pembayaran wajib dipilih sebelum quotation dikirim.");
-  }
-  if (match[2] === "submit" && requestedPaymentTerm === "dp_after_receipt" && !requestedDpPercent) {
-    fail(400, "Persentase DP wajib diisi antara 0 dan 100 persen.");
-  }
+  const submit = match[2] === "submit";
+  const submission = normalizeVendorQuoteSubmission(body, { requirePaymentTerms: submit });
   let resultingStatus = quote.status;
   await withTransaction(async (db) => {
+    // Submitted/selected replay is read-only and never acquires a parent RFQ
+    // lock. For new vendor submissions, lock RFQ before quote, matching
+    // send-to-customer/customerDecision (including bulk quote rejection).
+    const preview = await loadQuote(db);
+    if (!preview) fail(404, "Link quotation tidak ditemukan.");
+    if (["submitted", "selected"].includes(preview.status)) {
+      resultingStatus = preview.status;
+      return;
+    }
+    const lockedRfq = await loadAdminRfq(preview.rfq_id, { client: db, forUpdate: true });
     const lockedQuote = await loadQuote(db, true);
-    if (!lockedQuote) fail(404, "Link quotation tidak ditemukan.");
+    if (!lockedQuote || Number(lockedQuote.rfq_id) !== Number(lockedRfq.id)) {
+      fail(409, "Quotation telah berubah; muat ulang lalu coba lagi.");
+    }
     const lockedExpired = lockedQuote.valid_until && new Date(lockedQuote.valid_until) < new Date();
-    if (lockedExpired && !["submitted", "selected"].includes(lockedQuote.status)) fail(410, "Link quotation sudah kedaluwarsa.");
-    const rfqLineIds = new Set((await db(
-      `select id from public.mkt_rfq_lines where rfq_id=$1`,
-      [lockedQuote.rfq_id],
-    )).rows.map((row) => Number(row.id)));
-    for (const line of lines) {
-      const rfqLineId = integer(line.rfqLineId, "RFQ line");
-      if (!rfqLineIds.has(rfqLineId)) fail(403, "RFQ line bukan bagian dari quotation ini.");
+    if (lockedExpired && !["submitted", "selected"].includes(lockedQuote.status)) {
+      fail(410, "Link quotation sudah kedaluwarsa.");
     }
     if (["submitted", "selected"].includes(lockedQuote.status)) {
       resultingStatus = lockedQuote.status;
@@ -917,80 +920,30 @@ async function handleVendorQuote(request, response, pathname, body) {
     if (!["invited", "opened", "requote_requested"].includes(lockedQuote.status)) {
       fail(409, "Quotation tidak dapat diedit pada status ini.");
     }
-    for (const line of lines) {
-      const rfqLineId = integer(line.rfqLineId, "RFQ line");
-      const price = decimal(line.offeredUnitPrice, "Harga", { positive: true });
-      const qty = decimal(line.offeredQty, "Qty", { positive: true });
-      const validUntil = text(line.validUntil);
-      const existingLine = (await db(
-        "select id from public.mkt_vendor_quote_lines where quote_id=$1 and rfq_line_id=$2 limit 1",
-         [lockedQuote.id, rfqLineId],
-      )).rows[0];
-      const lineValues = [
-        price,
-        qty,
-        line.leadTimeDays == null ? null : integer(line.leadTimeDays, "Lead time"),
-        text(line.stockStatus, "available"),
-        text(line.notes),
-        text(line.currency, "IDR"),
-        line.minimumOrderQty == null ? null : decimal(line.minimumOrderQty, "MOQ"),
-        validUntil,
-      ];
-      if (existingLine) {
-        await db(
-          `update public.mkt_vendor_quote_lines
-              set offered_unit_price=$1, offered_qty=$2, subtotal=$1*$2, lead_time_days=$3,
-                  stock_status=$4::mkt_stock_status, notes=$5, currency=$6,
-                  minimum_order_qty=$7, valid_until=$8, updated_at=now()
-            where id=$9`,
-           [...lineValues, existingLine.id],
-        );
-      } else {
-        await db(
-          `insert into public.mkt_vendor_quote_lines
-             (quote_id, rfq_line_id, vendor_catalog_item_id, offered_unit_price, offered_qty,
-              subtotal, lead_time_days, stock_status, notes, currency, minimum_order_qty, valid_until)
-            values ($1,$2,$3,$4,$5,($4::numeric)*($5::numeric),$6,$7::mkt_stock_status,$8,$9,$10,$11)`,
-           [lockedQuote.id, rfqLineId, line.vendorCatalogItemId ?? null, ...lineValues],
-        );
-      }
-    }
-    await db(
-      `update public.mkt_vendor_quotes
-          set notes=$1,
-              payment_terms=$2,
-              payment_term_code=$3,
-              payment_dp_percent=$4,
-              quotation_date=$5,
-              quotation_number=coalesce(quotation_number,'QT-'||rfq_id::text||'-'||vendor_id::text),
-              status=case when $6 then 'submitted'::mkt_quote_status else status end,
-              submitted_at=case when $6 then now() else submitted_at end,
-              updated_at=now()
-        where id=$7`,
-       [
-         text(body.notes),
-         requestedPaymentTerm ? paymentTermLabel(requestedPaymentTerm, requestedDpPercent) : text(body.paymentTerms),
-         requestedPaymentTerm,
-         requestedDpPercent,
-         text(body.quotationDate),
-         match[2] === "submit",
-         lockedQuote.id,
-       ],
-    );
-    resultingStatus = match[2] === "submit" ? "submitted" : lockedQuote.status;
-    if (match[2] === "submit") {
-      const updatedRfq = await db(
-        `update public.mkt_rfqs
-            set status=case when status in ('submitted','quoting') then 'quoted'::mkt_rfq_status else status end,
-                quote_count=(select count(*) from public.mkt_vendor_quotes where rfq_id=$1 and status='submitted'),
-                updated_at=now()
-          where id=$1 and status not in ('awarded','cancelled','expired')
-          returning id`,
-        [lockedQuote.rfq_id],
-      );
-      if (!updatedRfq.rowCount) fail(409, "RFQ sudah tidak menerima quotation.");
-      await writeEvent(db, { rfqId: lockedQuote.rfq_id, quoteId: lockedQuote.id, actorType: "vendor", actorId: String(lockedQuote.vendor_id), actorName: lockedQuote.supplier_name, action: "vendor_quote_submitted", description: "Vendor mengirim quotation" }, `quote-submitted:${lockedQuote.id}:${lockedQuote.requote_round ?? 0}`);
-      await queueEvent(db, { eventType: "vendor_quote_submitted", recipientType: "admin", rfqId: lockedQuote.rfq_id, quoteId: lockedQuote.id, payload: { rfqId: lockedQuote.rfq_id, quoteId: lockedQuote.id }, key: `quote-submitted:${lockedQuote.id}:${lockedQuote.requote_round ?? 0}` });
+    const saved = await persistVendorQuoteSubmission(db, {
+      quote: lockedQuote,
+      rfq: lockedRfq,
+      submission,
+      submit,
+      actor: {
+        actorType: "vendor",
+        actorId: String(lockedQuote.vendor_id),
+        actorName: lockedQuote.supplier_name,
+        action: "vendor_quote_submitted",
+        description: "Vendor mengirim quotation",
+      },
+      writeEvent: (data, key) => writeEvent(db, data, key),
+    });
+    resultingStatus = saved.status;
+    if (submit) {
+      await queueEvent(db, {
+        eventType: "vendor_quote_submitted",
+        recipientType: "admin",
+        rfqId: lockedQuote.rfq_id,
+        quoteId: lockedQuote.id,
+        payload: { rfqId: lockedQuote.rfq_id, quoteId: lockedQuote.id },
+        key: `quote-submitted:${lockedQuote.id}:${lockedQuote.requote_round ?? 0}`,
+      });
       await notifyAdmins(db, {
         eventKey: `quote-submitted:${lockedQuote.id}:${lockedQuote.requote_round ?? 0}`,
         type: "vendor_quote_submitted",
@@ -998,7 +951,7 @@ async function handleVendorQuote(request, response, pathname, body) {
         message: `Vendor mengirim quotation untuk RFQ ${lockedQuote.rfq_number ?? lockedQuote.rfq_id}.`,
         resourceType: "rfq",
         resourceId: lockedQuote.rfq_id,
-        link: `/admin?tab=service-operations`,
+        link: "/admin?tab=service-operations",
         payload: { rfqId: Number(lockedQuote.rfq_id), quoteId: Number(lockedQuote.id) },
       });
     }
@@ -1023,6 +976,73 @@ async function inviteVendorsToExistingRfq(db, rfqId, vendorIds) {
 }
 
 async function handleAdminMarketplace(request, response, pathname, body, user) {
+  const internalVendorPo = pathname.match(
+    /^\/api\/mkt\/admin\/purchase-orders\/(\d+)\/internal-vendor-accept$/,
+  );
+  if (internalVendorPo && (request.method === "GET" || request.method === "POST")) {
+    const poId = integer(internalVendorPo[1], "PO");
+    if (request.method === "GET") {
+      const { data } = await loadInternalVendorPoAcceptance({
+        db: query, admin: user, poId, env: process.env,
+      });
+      response._sendJson(200, { ok: true, data });
+      return true;
+    }
+    const result = await withTransaction(async (db) => {
+      const { po, authorization } = await loadInternalVendorPoAcceptance({
+        db, admin: user, poId, env: process.env,
+        decision: body, forUpdate: true,
+      });
+      const accepted = await acceptVendorPurchaseOrder({
+        db, po: {
+          ...po,
+          vendor_name: po.supplier_name,
+        },
+        adminActor: {
+          id: authorization.adminId,
+          name: authorization.adminName,
+          reason: authorization.auditReason,
+        },
+        writeEvent, queueEvent, customerNotification,
+      });
+      return { poId, ...accepted };
+    });
+    response._sendJson(200, { ok: true, data: result });
+    return true;
+  }
+
+  const internalQuoteDraft = pathname.match(
+    /^\/api\/mkt\/admin\/rfqs\/(\d+)\/vendor-quotes\/(\d+)\/internal-draft$/,
+  );
+  if (request.method === "GET" && internalQuoteDraft) {
+    const data = await loadInternalVendorQuoteDraft({
+      db: query, admin: user,
+      rfqId: integer(internalQuoteDraft[1], "RFQ"),
+      quoteId: integer(internalQuoteDraft[2], "Quotation"),
+      env: process.env,
+    });
+    response._sendJson(200, { ok: true, data });
+    return true;
+  }
+
+  const internalQuoteSubmit = pathname.match(
+    /^\/api\/mkt\/admin\/rfqs\/(\d+)\/vendor-quotes\/(\d+)\/submit-internal$/,
+  );
+  if (request.method === "POST" && internalQuoteSubmit) {
+    const rfqId = integer(internalQuoteSubmit[1], "RFQ");
+    const quoteId = integer(internalQuoteSubmit[2], "Quotation");
+    const result = await withTransaction((db) => submitInternalVendorQuote({
+      db,
+      admin: user,
+      rfqId,
+      quoteId,
+      body,
+      env: process.env,
+      writeEvent: (data, key) => writeEvent(db, data, key),
+    }));
+    response._sendJson(200, { ok: true, data: result });
+    return true;
+  }
   const rfqList = pathname === "/api/mkt/admin/rfqs";
   if (request.method === "GET" && rfqList) {
     const rows = await query(`
@@ -1097,22 +1117,15 @@ async function handleAdminMarketplace(request, response, pathname, body, user) {
   }
   const quotes = pathname.match(/^\/api\/mkt\/admin\/rfqs\/(\d+)\/vendor-quotes$/);
   if (request.method === "GET" && quotes) {
-    // Read-only readiness metadata for internal vendor quotations. No contact
-    // details, opaque tokens or third-party credentials are returned.
-    const result = await query(`select q.id, q.vendor_id, q.status, q.updated_at,
-        s.name as vendor_name, coalesce(s.is_internal_vendor,false) as is_internal_vendor,
+    // Contact indicators only: not delivery evidence or authority to quote.
+    const result = await query(`select q.id, q.vendor_id, q.status, q.updated_at, s.name as vendor_name, coalesce(s.is_internal_vendor,false) as is_internal_vendor,
         (nullif(btrim(s.phone),'') is not null) as has_vendor_phone,
         exists (select 1 from public.portal_customers pc
                   where pc.role='vendor' and pc.account_status='active'
+                    and nullif(btrim(s.contact_email),'') is not null
                     and lower(pc.email)=lower(s.contact_email)) as has_active_vendor_account,
-        coalesce(sum(ql.negotiated_subtotal),sum(ql.subtotal),0) as deal_total
-      from public.mkt_vendor_quotes q
-      left join public.suppliers s on s.id=q.vendor_id
-      left join public.mkt_vendor_quote_lines ql on ql.quote_id=q.id
-      where q.rfq_id=$1
-      group by q.id,s.id,s.name,s.is_internal_vendor,s.phone,s.contact_email
-      order by q.created_at desc`, [integer(quotes[1], "RFQ")]);
-    response._sendJson(200, { ok: true, data: result.rows.map((r) => ({ id: Number(r.id), quoteId: Number(r.id), vendorId: Number(r.vendor_id), vendorName: r.vendor_name, status: r.status, updatedAt: r.updated_at, dealTotal: Number(r.deal_total), isInternalVendor: Boolean(r.is_internal_vendor), hasVendorPhone: Boolean(r.has_vendor_phone), hasActiveVendorAccount: Boolean(r.has_active_vendor_account) })) });
+        coalesce(sum(ql.negotiated_subtotal),sum(ql.subtotal),0) as deal_total from public.mkt_vendor_quotes q left join public.suppliers s on s.id=q.vendor_id left join public.mkt_vendor_quote_lines ql on ql.quote_id=q.id where q.rfq_id=$1 group by q.id,s.name,s.is_internal_vendor,s.phone,s.contact_email order by q.created_at desc`, [integer(quotes[1], "RFQ")]);
+    response._sendJson(200, { ok: true, data: result.rows.map((r) => ({ id: Number(r.id), quoteId: Number(r.id), vendorId: Number(r.vendor_id), vendorName: r.vendor_name, isInternalVendor: r.is_internal_vendor === true, hasVendorPhone: r.has_vendor_phone === true, hasActiveVendorAccount: r.has_active_vendor_account === true, status: r.status, updatedAt: r.updated_at, dealTotal: Number(r.deal_total) })) });
     return true;
   }
   const deal = pathname.match(/^\/api\/mkt\/admin\/rfqs\/(\d+)\/quotes\/(\d+)\/deal-price$/);
@@ -1693,80 +1706,9 @@ async function handlePublicVendorPo(request, response, pathname, body) {
     const locked = await vendorPoByToken(db, tokenValue, { forUpdate: true });
 
     if (action === "accept") {
-      if (locked.confirmed_at) {
-        return { status: locked.status, poNumber: locked.po_number, alreadyProcessed: true };
-      }
-      if (locked.status === "issued") {
-        await db(
-          `update public.mkt_purchase_orders
-              set status='vendor_accepted'::mkt_po_status, confirmed_at=now(), updated_at=now()
-            where id=$1 and status='issued'`,
-          [locked.id],
-        );
-        await writeEvent(
-          db,
-          {
-            rfqId: locked.rfq_id,
-            poId: locked.id,
-            actorType: "vendor",
-            actorId: String(locked.vendor_id),
-            actorName: locked.vendor_name,
-            action: "po_vendor_accepted",
-            oldValue: { status: "issued" },
-            newValue: { status: "vendor_accepted" },
-            description: "Vendor menerima Purchase Order.",
-          },
-          `po:${locked.id}:vendor_accepted`,
-        );
-        await queueEvent(db, {
-          eventType: "po_vendor_accepted",
-          recipientType: "admin",
-          rfqId: locked.rfq_id,
-          poId: locked.id,
-          payload: { poId: locked.id, status: "vendor_accepted" },
-          key: `po:${locked.id}:vendor_accepted`,
-        });
-        await customerNotification(
-          db,
-          {
-            id: locked.rfq_id,
-            rfq_number: locked.rfq_number,
-            portal_customer_id: locked.portal_customer_id,
-            buyer_email: locked.buyer_email,
-          },
-          `po:${locked.id}:vendor_accepted:customer`,
-          "po_vendor_accepted",
-          "PO diterima vendor",
-          `Vendor telah menerima ${locked.po_number}. Silakan pilih metode pengiriman.`,
-          { poId: Number(locked.id), status: "vendor_accepted" },
-        );
-        return { status: "vendor_accepted", poNumber: locked.po_number, alreadyProcessed: false };
-      }
-      if (["production", "ready_to_ship", "in_transit"].includes(locked.status)) {
-        await db(
-          `update public.mkt_purchase_orders
-              set confirmed_at=now(), updated_at=now()
-            where id=$1 and confirmed_at is null`,
-          [locked.id],
-        );
-        await writeEvent(
-          db,
-          {
-            rfqId: locked.rfq_id,
-            poId: locked.id,
-            actorType: "vendor",
-            actorId: String(locked.vendor_id),
-            actorName: locked.vendor_name,
-            action: "po_vendor_accepted_legacy",
-            oldValue: { status: locked.status, confirmedAt: null },
-            newValue: { status: locked.status, confirmedAt: "now" },
-            description: "Vendor mengonfirmasi PO yang sudah terlanjur masuk fulfillment.",
-          },
-          `po:${locked.id}:vendor_accepted_legacy`,
-        );
-        return { status: locked.status, poNumber: locked.po_number, alreadyProcessed: false };
-      }
-      fail(409, "PO tidak berada pada tahap yang dapat dikonfirmasi vendor.");
+      return acceptVendorPurchaseOrder({
+        db, po: locked, writeEvent, queueEvent, customerNotification,
+      });
     }
 
     if (locked.status !== "issued") fail(409, "PO tidak menunggu konfirmasi vendor.");

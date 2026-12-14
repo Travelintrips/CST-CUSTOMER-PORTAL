@@ -1,4 +1,8 @@
-import { pool, query } from "./db.mjs";
+import { pool, query, databaseEnvironment, databaseConnectionSource } from "./db.mjs";
+import { getSession } from "./session.mjs";
+import { buildDevVendorQuoteShare } from "./vendor-quote-share.mjs";
+import { getDevVendorWhatsAppReadiness, sendOneDevVendorWhatsAppInvite } from "./dev-vendor-wa-invite.mjs";
+import { getDevVendorWhatsAppSyncState, syncDevVendorWhatsAppStatus } from "./dev-vendor-wa-status.mjs";
 import {
   deleteDocumentObject,
   documentType,
@@ -7,7 +11,11 @@ import {
   uploadDocument,
 } from "./storage.mjs";
 import { createFreightActionToken } from "./freight-operations.mjs";
-import { corporatePoApprovalGateDevEnabled, stageDevExistingCompanyApproval } from "./corporate-po-affiliation-gate.mjs";
+import { corporatePoApprovalGateDevEnabled, companyAffiliationReviewRequiredDev, financialInvoiceCompanyReviewRequiredDev, stageDevExistingCompanyApproval } from "./corporate-po-affiliation-gate.mjs";
+import {
+  isDevCompanySelfApprovalEnabled,mintDevCompanySelfApprovalChallenge,
+  verifyDevCompanySelfApproval,trustedDevBizPortalOrigin,
+} from "./dev-company-self-affiliation.mjs";
 
 const TERMINAL_STATUSES = new Set(["completed", "cancelled", "rejected", "expired", "done"]);
 const SERVICE_LABELS = {
@@ -604,6 +612,44 @@ async function handleAdminApprovals(ctx) {
 async function handleAdminCompanyRequests(ctx) {
   const { request, response, url } = ctx;
   const idMatch = url.pathname.match(/^\/api\/portal\/admin\/company-requests\/(\d+)$/);
+  const selfChallengeMatch = url.pathname.match(
+    /^\/api\/portal\/admin\/company-requests\/(\d+)\/self-approval-challenge$/
+  );
+  if (request.method === "GET" && selfChallengeMatch) {
+    if (!isDevCompanySelfApprovalEnabled() || Number(url.searchParams.get("companyId"))!==1)
+      return adminError(ctx,403,"Persetujuan mandiri Super Admin tidak tersedia.");
+    const requestId=Number(selfChallengeMatch[1]);
+    if (!Number.isSafeInteger(requestId) || requestId<=0)return adminError(ctx,400,"Request tidak valid.");
+    const applicant=await query(
+      `select r.id,r.portal_customer_id
+         from public.portal_company_requests r
+         join public.companies co ON co.id=1 AND co.is_active=true
+        where r.id=$1 and r.portal_customer_id=$2
+          and r.status in ('pending','in_review')
+          and lower(btrim(r.requested_company_name))=
+              lower(btrim(coalesce(co.company_name,co.legal_name,co.name)))
+        limit 2`,[requestId,ctx.user.id],
+    );
+    const canonical=await query(
+      `select id from public.users
+        where lower(btrim(email))=lower(btrim($1))
+          and role='super_admin' and system_role='super_admin'
+          and status='active' and is_active=true
+          and (company_id is null or company_id=1)
+        limit 2`,[ctx.user.email],
+    );
+    if(applicant.rows.length!==1 || canonical.rows.length!==1)
+      return adminError(ctx,403,"Akun tidak memenuhi syarat persetujuan mandiri CST.");
+    try {
+      const challenge=mintDevCompanySelfApprovalChallenge({
+        requestId,companyId:1,applicantId:ctx.user.id,portalUser:ctx.user,
+      });
+      const bizportalOrigin=trustedDevBizPortalOrigin();
+      response.setHeader("Cache-Control","no-store");
+      ctx.sendJson(response,200,{challenge,bizportalOrigin,expiresInSeconds:90});
+    }catch{return adminError(ctx,503,"Verifikasi Super Admin BizPortal tidak tersedia.");}
+    return;
+  }
   if (request.method === "GET") {
     const where = idMatch ? "and r.id = $1" : "";
     const params = idMatch ? [Number(idMatch[1])] : [];
@@ -621,8 +667,23 @@ async function handleAdminCompanyRequests(ctx) {
         limit 250`,
       params,
     );
+    let canonicalSelfReviewer=false;
+    if (isDevCompanySelfApprovalEnabled() && ctx.user?.role==="admin") {
+      const verified=await query(
+        `select id from public.users
+          where lower(btrim(email))=lower(btrim($1))
+            and role='super_admin' and system_role='super_admin'
+            and status='active' and is_active=true
+            and (company_id is null or company_id=1)
+          limit 2`,[ctx.user.email],
+      );
+      canonicalSelfReviewer=verified.rows.length===1;
+    }
     const data = result.rows.map((row) => ({
       id: Number(row.id), customerId: Number(row.portal_customer_id),
+      canSelfApproveAsSuperAdmin:canonicalSelfReviewer &&
+        Number(row.portal_customer_id)===Number(ctx.user.id) &&
+        ["pending","in_review"].includes(row.status),
       customerName: row.customer_name, customerEmail: row.customer_email,
       requestedCompanyName: row.requested_company_name,
       requestedRegistrationNumber: row.requested_registration_number,
@@ -645,7 +706,7 @@ async function handleAdminCompanyRequests(ctx) {
   const matchedCompanyId = body.matchedCompanyId == null ? null : numberOrNull(body.matchedCompanyId);
   if (!["pending", "in_review", "approved", "rejected"].includes(status)) return adminError(ctx, 400, "Status company request tidak valid.");
   if (body.matchedCompanyId != null && (!matchedCompanyId || matchedCompanyId <= 0)) return adminError(ctx, 400, "Company tidak valid.");
-  if (corporatePoApprovalGateDevEnabled() && status === "approved" && matchedCompanyId == null) {
+  if (companyAffiliationReviewRequiredDev() && status === "approved" && matchedCompanyId == null) {
     return adminError(ctx, 400, "Pilih perusahaan canonical sebelum menyetujui afiliasi.");
   }
   // The request decision, membership, and profile are one unit. A successful
@@ -670,6 +731,66 @@ async function handleAdminCompanyRequests(ctx) {
       await client.query("rollback");
       return adminError(ctx, 409, "Permohonan perusahaan ini sudah diputuskan. Muat ulang daftar.");
     }
+    let signedSelfReview=null;
+    if (status === "approved" && financialInvoiceCompanyReviewRequiredDev()
+        && Number(current.portal_customer_id) === Number(ctx.user.id)) {
+      if (!isDevCompanySelfApprovalEnabled() || matchedCompanyId!==1) {
+        await client.query("rollback");
+        return adminError(ctx,403,"Persetujuan mandiri memerlukan verifikasi Super Admin.");
+      }
+      // Revalidate and lock the signed Portal Admin identity in the same
+      // write transaction; revoked roles and auth_version cannot race consent.
+      const session=getSession(request);
+      const portalIdentity=await client.query(
+        `select id,email,role,account_status,auth_version
+           from public.portal_customers where id=$1 for share`,
+        [current.portal_customer_id],
+      );
+      const portal=portalIdentity.rows[0];
+      if(portalIdentity.rows.length!==1 ||
+         !session || session.tokenFamily!=="portal-jwt" ||
+         Number(session.id)!==Number(current.portal_customer_id) ||
+         Number(session.id)!==Number(ctx.user.id) ||
+         session.role!=="admin" || portal.role!=="admin" ||
+         portal.account_status!=="active" ||
+         String(portal.email??"").trim().toLowerCase()!==
+           String(session.email??"").trim().toLowerCase() ||
+         String(portal.email??"").trim().toLowerCase()!==
+           String(ctx.user.email??"").trim().toLowerCase() ||
+         Number(session.authVersion??-1)!==Number(portal.auth_version??0) ||
+         Number(ctx.user.auth_version??0)!==Number(portal.auth_version??0)){
+        await client.query("rollback");
+        return adminError(ctx,403,
+          "Sesi Admin sudah berubah. Login ulang sebelum persetujuan mandiri.");
+      }
+      const canonical=await client.query(
+        `select id,email from public.users
+         where lower(btrim(email))=lower(btrim($1))
+           and role='super_admin' and system_role='super_admin'
+           and status='active' and is_active=true
+           and (company_id is null or company_id=1)
+         limit 2 for share`,[ctx.user.email],
+      );
+      const requested=await client.query(
+        `select r.id from public.portal_company_requests r
+           join public.companies co on co.id=1 AND co.is_active=true
+         where r.id=$1 and r.portal_customer_id=$2
+           and lower(btrim(r.requested_company_name))=
+               lower(btrim(coalesce(co.company_name,co.legal_name,co.name)))
+         limit 2`,[id,current.portal_customer_id],
+      );
+      const verified=verifyDevCompanySelfApproval({
+        challenge:body.selfApprovalChallenge,proof:body.selfApprovalProof,
+        portalUser:ctx.user,companyId:1,requestId:id,applicantId:current.portal_customer_id,
+      });
+      if (canonical.rows.length!==1 || requested.rows.length!==1 ||
+          !verified || verified.actorId!==canonical.rows[0].id ||
+          verified.email!==String(canonical.rows[0].email).trim().toLowerCase()) {
+        await client.query("rollback");
+        return adminError(ctx,403,"Persetujuan mandiri memerlukan sesi Super Admin BizPortal baru dan bukti sah.");
+      }
+      signedSelfReview=verified.proofFingerprint;
+    }
 
     let canonicalCompanyName = null;
     if (matchedCompanyId != null) {
@@ -693,7 +814,12 @@ async function handleAdminCompanyRequests(ctx) {
               reviewed_by = $4, reviewed_at = now(), updated_at = now()
         where id = $5 and status in ('pending', 'in_review')
         returning id`,
-      [status, matchedCompanyId, text(body.reviewNote) || null, ctx.user.id, id],
+      [status, matchedCompanyId,
+       signedSelfReview
+         ? "DEV_SUPERADMIN_SELF_APPROVAL_SIGNED:"+signedSelfReview+
+           (text(body.reviewNote) ? " | "+text(body.reviewNote) : "")
+         : text(body.reviewNote)||null,
+       ctx.user.id, id],
     );
     if (updated.rowCount !== 1) {
       const error = new Error("Permohonan perusahaan berubah. Muat ulang daftar.");
@@ -2165,7 +2291,7 @@ async function loadServiceRows() {
       `select id, order_number, status, tracking_status, customer_name, customer_email,
               customer_phone, company_id, portal_customer_id,
               origin_port, destination_port, estimated_price_idr, final_price_idr,
-              grand_total, pricing_breakdown, notes, created_at, updated_at
+              grand_total, pricing_breakdown, customer_notes as notes, created_at, updated_at
          from public.ocean_freight_orders
         order by created_at desc limit 500`,
     ),
@@ -2388,12 +2514,112 @@ async function loadMarketplaceVendorRouting(rfqId) {
 async function handleServiceOperations(ctx) {
   const { request, response, url } = ctx;
   const vendorRoutingMatch = url.pathname.match(/^\/api\/portal\/admin\/service-operations\/marketplace\/(\d+)\/vendor-routing$/);
+  const vendorShareMatch = url.pathname.match(/^\/api\/portal\/admin\/service-operations\/marketplace\/(\d+)\/vendor-routing\/invite-link$/);
+  const vendorWaReadinessMatch = url.pathname.match(/^\/api\/portal\/admin\/service-operations\/marketplace\/(\d+)\/vendor-routing\/whatsapp-readiness$/);
+  const vendorWaSendMatch = url.pathname.match(/^\/api\/portal\/admin\/service-operations\/marketplace\/(\d+)\/vendor-routing\/send-whatsapp$/);
+  const vendorWaSyncMatch = url.pathname.match(/^\/api\/portal\/admin\/service-operations\/marketplace\/(\d+)\/vendor-routing\/whatsapp-sync$/);
+  const vendorWaStatusMatch = url.pathname.match(/^\/api\/portal\/admin\/service-operations\/marketplace\/(\d+)\/vendor-routing\/whatsapp-status$/);
+  if ((request.method === "GET" && (vendorWaReadinessMatch || vendorWaStatusMatch))
+    || (request.method === "POST" && (vendorWaSendMatch || vendorWaSyncMatch))) {
+    if (process.env.APP_ENV !== "development" || process.env.NODE_ENV === "production"
+      || databaseEnvironment !== "development" || databaseConnectionSource !== "SUPABASE_DATABASE_URL_DEV") {
+      return adminError(ctx, 404, "Kirim WA vendor hanya tersedia di DEV.");
+    }
+    const rfqId = Number((vendorWaReadinessMatch ?? vendorWaStatusMatch ?? vendorWaSendMatch ?? vendorWaSyncMatch)[1]);
+    const quoteId = Number(request.method === "GET" ? url.searchParams.get("quoteId") : ctx.body?.quoteId);
+    if (!Number.isSafeInteger(quoteId) || quoteId <= 0) {
+      return adminError(ctx, 400, "Quote ID tidak valid.");
+    }
+    try {
+      if (request.method === "GET") {
+        const queueRows = await query(
+          "select id from public.mkt_notification_queue where rfq_id=$1 and vendor_quote_id=$2 and event_type='rfq_vendor_invited' and channel='whatsapp' order by id limit 2",
+          [rfqId, quoteId],
+        );
+        if (queueRows.rows.length !== 1) {
+          return adminError(ctx, 409, "Antrean undangan vendor tidak unik atau belum tersedia.");
+        }
+        if (vendorWaStatusMatch) {
+          const status = await getDevVendorWhatsAppSyncState({
+            queueId: Number(queueRows.rows[0].id), rfqId, quoteId,
+          });
+          ctx.sendJson(response, 200, { data: status });
+        } else {
+          const readiness = await getDevVendorWhatsAppReadiness({
+            queueId: Number(queueRows.rows[0].id), rfqId, quoteId,
+          });
+          ctx.sendJson(response, 200, { data: readiness });
+        }
+      } else if (vendorWaSyncMatch) {
+        const synced = await syncDevVendorWhatsAppStatus({
+          queueId: ctx.body?.queueId, rfqId, quoteId,
+        });
+        ctx.sendJson(response, 200, { data: synced });
+      } else {
+        const result = await sendOneDevVendorWhatsAppInvite({
+          queueId: ctx.body?.queueId, rfqId, quoteId,
+          recipientLast4: ctx.body?.recipientLast4,
+          confirmedRecipient: ctx.body?.confirmedRecipient === true,
+        });
+        ctx.sendJson(response, 200, { data: result });
+      }
+    } catch (problem) {
+      if (Number.isInteger(problem?.statusCode)) {
+        return adminError(ctx, problem.statusCode, problem.message);
+      }
+      throw problem;
+    }
+    return;
+  }
+  if (request.method === "GET" && vendorShareMatch) {
+    if (process.env.APP_ENV !== "development" || process.env.NODE_ENV === "production"
+      || databaseEnvironment !== "development" || databaseConnectionSource !== "SUPABASE_DATABASE_URL_DEV") {
+      return adminError(ctx, 404, "Tautan undangan vendor hanya tersedia di DEV.");
+    }
+    const rfqId = Number(vendorShareMatch[1]);
+    const quoteId = Number(url.searchParams.get("quoteId"));
+    if (!Number.isSafeInteger(quoteId) || quoteId <= 0) {
+      return adminError(ctx, 400, "Quote ID wajib dipilih.");
+    }
+    const quoteResult = await query(
+      `select q.id, q.rfq_id, q.vendor_id, q.status, q.token, q.valid_until,
+              (q.valid_until > now()) as invite_not_expired,
+              r.rfq_number, s.name as supplier_name,
+              s.is_active as supplier_active, s.phone as supplier_phone,
+              s.contact_person
+         from public.mkt_vendor_quotes q
+         join public.mkt_rfqs r on r.id=q.rfq_id
+         join public.suppliers s on s.id=q.vendor_id
+        where q.id=$1 and q.rfq_id=$2
+        limit 1`,
+      [quoteId, rfqId],
+    );
+    try {
+      const share = buildDevVendorQuoteShare({
+        row: quoteResult.rows[0], rfqId, quoteId,
+      });
+      // A vendor quotation link is a bearer credential. Return it only
+      // upon explicit Admin request; never cache or log the token.
+      response.setHeader("Cache-Control", "no-store");
+      ctx.sendJson(response, 200, { data: share });
+    } catch (error) {
+      if (Number.isInteger(error?.statusCode)) {
+        return adminError(ctx, error.statusCode, error.message);
+      }
+      throw error;
+    }
+    return;
+  }
   const detailMatch = url.pathname.match(/^\/api\/portal\/admin\/service-operations\/([^/]+)\/(\d+)$/);
   const actionMatch = url.pathname.match(/^\/api\/portal\/admin\/service-operations\/([^/]+)\/(\d+)\/actions$/);
   if (request.method === "GET" && vendorRoutingMatch) {
     const routing = await loadMarketplaceVendorRouting(Number(vendorRoutingMatch[1]));
     if (!routing) return adminError(ctx, 404, "RFQ canonical tidak ditemukan.");
-    ctx.sendJson(response, 200, { data: routing });
+    const vendorShareSupported = process.env.APP_ENV === "development"
+      && process.env.NODE_ENV !== "production"
+      && databaseEnvironment === "development"
+      && databaseConnectionSource === "SUPABASE_DATABASE_URL_DEV";
+    ctx.sendJson(response, 200, { data: { ...routing, vendorShareSupported } });
     return;
   }
   if (request.method === "GET" && detailMatch) {

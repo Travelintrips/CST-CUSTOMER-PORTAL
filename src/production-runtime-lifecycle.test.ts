@@ -8,7 +8,10 @@ describe("production runtime availability lifecycle", () => {
 
     expect(server).toContain('let runtimeState = "starting"');
     expect(server).toContain("async function establishRuntimeReadiness()");
-    expect(server).toContain("server.listen(PORT, \"0.0.0.0\")");
+    // Production defaults to its original listener. Only an explicit DEV-only
+    // host-network override binds localhost to avoid exposing the shadow API.
+    expect(server).toContain('process.env.PORTAL_DEV_BIND_HOST === "127.0.0.1"');
+    expect(server).toContain('"127.0.0.1" : "0.0.0.0"');
     expect(server).toContain("void establishRuntimeReadiness()");
     expect(server).toContain('pathname.startsWith("/api/")');
     expect(server).toContain('runtimeState !== "ready"');
@@ -142,7 +145,7 @@ describe("production runtime availability lifecycle", () => {
   it("makes onboarding approval atomic and locks the approval row", () => {
     const adminPortal = readFileSync(join(process.cwd(), "server/admin-portal.mjs"), "utf8");
 
-    expect(adminPortal).toContain('import { pool, query } from "./db.mjs"');
+    expect(adminPortal).toContain('import { pool, query, databaseEnvironment, databaseConnectionSource } from "./db.mjs"');
     expect(adminPortal).toContain('await client.query("begin")');
     expect(adminPortal).toContain("for update");
     expect(adminPortal).toContain('await client.query("commit")');

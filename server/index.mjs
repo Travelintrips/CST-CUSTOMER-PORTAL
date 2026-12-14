@@ -15,6 +15,7 @@ import {
   sessionCookies,
   verifySession,
 } from "./session.mjs";
+import { isPortalLoginMethodAllowed } from "./dev-admin-email-otp-policy.mjs";
 import {
   handleAdminApprovals,
   handleAdminCompanyRequests,
@@ -36,6 +37,7 @@ import { handleDevCustomerMarketplaceQuote } from "./customer-marketplace-rfq.mj
 import { handleBizPortalActionBridge } from "./bizportal-action-bridge.mjs";
 import { createLogisticPaylabsLink, getLogisticPaylabsState, handlePaylabsAdminRoute, handlePaylabsWebhook } from "./paylabs-service.mjs";
 import { processMarketplaceWhatsAppQueue } from "./whatsapp-service.mjs";
+import { startDevVendorWaStatusPoller, stopDevVendorWaStatusPoller } from "./dev-vendor-wa-status-poller.mjs";
 import { startBackgroundLeadership, stopBackgroundLeadership } from "./background-leader.mjs";
 import {
   getOperationalSummary,
@@ -47,10 +49,29 @@ import {
 } from "./operational-health.mjs";
 import {
   handleAdminInvoices,
+  handleAutomaticInvoiceRun,
   handleAdminPayments,
   handleCustomerInvoices,
   handleCustomerPayments,
 } from "./billing-operations.mjs";
+import { loadDevOriginalAccountingOwner } from "./dev-original-accounting-owner-loader.mjs";
+import { isAutomaticInvoiceDevEnabled, isAutomaticInvoicePilotInvoice } from "./dev-auto-invoice-policy.mjs";
+import { readDevAutoInvoiceStatus } from "./dev-auto-invoice-status.mjs";
+import { isDevInvoiceScopedWriterRequested } from "./dev-customer-invoice-scoped-client.mjs";
+import { readCstDevDbaApprovalReadiness } from "./dev-dba-approval-readiness.mjs";
+import {
+  mintPortalInvoiceChallenge, isDualSuperAdminProofRequired,
+  verifyIndependentBizPortalSuperAdminProof,
+} from "./dev-bizportal-invoice-attestation.mjs";
+import {
+  isInvoiceOwnerHandoffEnabled, createInvoiceOwnerHandoff,
+  submitInvoiceOwnerHandoff, takeInvoiceOwnerHandoff,
+  readInvoiceOwnerHandoffReview,isTrustedInvoiceOwnerHandoffPost,
+} from "./dev-invoice-owner-handoff.mjs";
+import {
+  invoiceReviewSnapshotRequired,readInvoiceOwnerReviewSnapshot,
+  invoiceOwnerReviewDigest,
+} from "./dev-invoice-owner-review-snapshot.mjs";
 import { handleFreightRoute } from "./freight-operations.mjs";
 import { handleGoogleMapsRoute } from "./google-maps-service.mjs";
 import {
@@ -253,6 +274,11 @@ function corsHeaders(request) {
 
 function enforceRequestPolicy(request) {
   const origin = request.headers.origin;
+  // One narrowly-scoped signed-OTP handoff from the Owner's BizPortal
+  // device. This is never an Invoice issuance route or a cookie-authenticated
+  // mutation. All other cross-site requests keep the original restrictions.
+  const crossDeviceHandoff=isTrustedInvoiceOwnerHandoffPost(request);
+  if (crossDeviceHandoff) return;
   if (origin && !isAllowedOrigin(request, origin)) {
     const error = new Error("Origin is not allowed.");
     error.statusCode = 403;
@@ -400,6 +426,15 @@ async function requireUser(request, response) {
     sendError(response, 401, "Session is no longer valid.");
     return null;
   }
+  // Enforce the same OTP-only Admin policy on every authenticated API request.
+  // A previously issued password/Google/WA/legacy Admin session cannot retain
+  // access when the DEV OTP-only flag is enabled; the method is signed JWT data.
+  if (!isPortalLoginMethodAllowed(user, session.authMethod ?? null)) {
+    sendError(response, 401, "Admin session requires a fresh Email OTP login.");
+    return null;
+  }
+  // authMethod is a signed JWT claim, not a browser field or database input.
+  user.authMethod = session.authMethod ?? null;
   return user;
 }
 
@@ -833,6 +868,12 @@ async function handleSetCookie(request, response) {
   const session = verifySession(token);
   if (!session) {
     sendError(response, 401, "Invalid session token.");
+    return;
+  }
+  // A signed historical Admin token must not be reissued as a cookie when
+  // DEV now requires Email OTP. Keep customer/vendor sessions unchanged.
+  if (!isPortalLoginMethodAllowed(session, session.authMethod ?? null)) {
+    sendError(response, 401, "Admin session requires Email OTP login.");
     return;
   }
   sendEmpty(response, 204, { "Set-Cookie": sessionCookies(token) });
@@ -4736,11 +4777,289 @@ async function route(request, response) {
     if (user) await handleCustomerPayments({ request, response, user, sendJson, sendError });
     return;
   }
+  if (request.method === "GET" &&
+      pathname === "/api/portal/admin/accounting/attestation-config") {
+    const user = await requireAdmin(request, response);
+    if (!user) return;
+    const required = isDualSuperAdminProofRequired() &&
+      process.env.CUSTOMER_PORTAL_REQUIRE_BIZPORTAL_ATTEST_DEV === "true";
+    if (!required) {
+      sendJson(response, 200, {required:false,ownerHandoff:false});
+      return;
+    }
+    const configured = (process.env.CUSTOMER_PORTAL_BIZPORTAL_AUTH_ORIGIN_DEV ?? "").trim();
+    let bizportalOrigin = null;
+    try {
+      const origin = new URL(configured);
+      if (origin.origin === configured && !origin.username && !origin.password &&
+          (origin.protocol === "https:" ||
+           (origin.protocol === "http:" && origin.hostname === "127.0.0.1"))) {
+        bizportalOrigin = origin.origin;
+      }
+    } catch {}
+    if (!bizportalOrigin) {
+      sendError(response, 503, "Alamat BizPortal DEV untuk otorisasi belum terverifikasi.");
+      return;
+    }
+    sendJson(response, 200, {required:true,bizportalOrigin,ownerHandoff:isInvoiceOwnerHandoffEnabled()});
+    return;
+  }
+  // Source-only, opt-in DEV Owner handoff. A separate authenticated BizPortal
+  // browser submits the independent signed proof, but only the ORIGINAL Portal
+  // issuer may claim it and invoke the unchanged Invoice handler.
+  const handoffReviewMatch = pathname.match(/^\/api\/portal\/dev\/invoice-owner-handoff\/([A-Za-z0-9_-]{43})\/review$/);
+  if (handoffReviewMatch && request.method === "GET") {
+    if(!isInvoiceOwnerHandoffEnabled()) {
+      sendError(response,404,"Endpoint tidak tersedia.");return;
+    }
+    // Only the random 80s capability ticket can read this transient source.
+    // No PII is embedded in the URL, HMAC challenge or GitHub artifacts.
+    const review=readInvoiceOwnerHandoffReview({ticket:handoffReviewMatch[1]});
+    if (isAutomaticInvoiceDevEnabled() &&
+        isAutomaticInvoicePilotInvoice(review?.snapshot?.invoiceId, review?.snapshot?.companyId)) {
+      sendError(response,404,"Persetujuan Owner per invoice dinonaktifkan khusus untuk Order QA #108.");
+      return;
+    }
+    sendJson(response,200,review,{
+      "Referrer-Policy":"no-referrer",
+      "X-Frame-Options":"DENY",
+      "Content-Security-Policy":"default-src 'none'",
+    });
+    return;
+  }
+  const handoffReceiveMatch = pathname.match(/^\/api\/portal\/dev\/invoice-owner-handoff\/([A-Za-z0-9_-]{43})$/);
+  if (handoffReceiveMatch && request.method === "POST") {
+    if (!isTrustedInvoiceOwnerHandoffPost(request)) {
+      sendError(response, 403, "Handoff OTP tidak diizinkan.");
+      return;
+    }
+    const bytes = await readRawBody(request, 2300);
+    const fields = new URLSearchParams(bytes?.toString("utf8") ?? "");
+    if ([...fields.keys()].length !== 1 || !fields.has("proof")) {
+      sendError(response, 400, "Bukti persetujuan tidak valid.");
+      return;
+    }
+    const handoffReview = readInvoiceOwnerHandoffReview({ticket:handoffReceiveMatch[1]});
+    if (isAutomaticInvoiceDevEnabled() &&
+        isAutomaticInvoicePilotInvoice(handoffReview?.snapshot?.invoiceId, handoffReview?.snapshot?.companyId)) {
+      sendError(response,404,"Persetujuan Owner per invoice dinonaktifkan khusus untuk Order QA #108.");
+      return;
+    }
+    submitInvoiceOwnerHandoff({
+      ticket:handoffReceiveMatch[1],proof:fields.get("proof"),
+      verify:verifyIndependentBizPortalSuperAdminProof,
+    });
+    response.writeHead(200,{
+      "Content-Type":"text/html; charset=utf-8",
+      "Cache-Control":"no-store","Referrer-Policy":"no-referrer",
+      "Content-Security-Policy":"default-src 'none'; frame-ancestors 'none'; base-uri 'none'",
+      "X-Frame-Options":"DENY",
+    });
+    response.end("<!doctype html><html lang=\"id\"><meta charset=\"utf-8\"><title>Persetujuan terkirim</title><body>Persetujuan Owner berhasil dikirim. Admin penerbit masih harus menerbitkan Invoice melalui akun Portal miliknya.</body></html>");
+    return;
+  }
+  const adminInvoiceHandoffStart = pathname.match(/^\/api\/portal\/admin\/invoices\/(\d+)\/owner-handoff$/);
+  if (adminInvoiceHandoffStart && request.method === "POST") {
+    const user = await requireAdmin(request,response);
+    if (!user) return;
+    if (!isInvoiceOwnerHandoffEnabled()) {sendError(response,404,"Endpoint tidak tersedia.");return;}
+    const invoiceId=Number(adminInvoiceHandoffStart[1]);
+    if (!Number.isSafeInteger(invoiceId) || invoiceId<=0) {
+      sendError(response,400,"Invoice tidak valid.");return;
+    }
+    const result=await query(
+      `select id,company_id from public.sales_documents
+        where id=$1 and company_id in (1,3)
+          and invoice_status in ('to_invoice','invoiced') limit 2`,
+      [invoiceId],
+    );
+    if(result.rows.length!==1){sendError(response,404,"Invoice tidak ditemukan.");return;}
+    const companyId=Number(result.rows[0].company_id);
+    if (isAutomaticInvoiceDevEnabled() && isAutomaticInvoicePilotInvoice(invoiceId, companyId)) {
+      sendError(response,404,"Persetujuan Owner per invoice dinonaktifkan khusus untuk Order QA #108.");
+      return;
+    }
+    // Read-only preflight prevents an ordinary/unassigned Portal Admin from
+    // prompting an Owner to authorize an Invoice they cannot lawfully issue.
+    // Final issuance STILL rechecks both identities under company RLS + locks.
+    const scopedIssuer=await query(
+      `select id from public.users
+        where lower(trim(email))=lower(trim($1))
+          and is_active is true and status='active'
+          and (
+            (role='admin' and company_id=$2)
+            or (role='super_admin' and system_role='super_admin'
+                and (company_id is null or company_id=$2))
+          )
+        limit 2`,
+      [user.email,companyId],
+    );
+    if (scopedIssuer.rows.length!==1) {
+      sendError(response,403,"Admin penerbit belum memiliki penugasan perusahaan yang sah.");
+      return;
+    }
+    const reviewSnapshot=await readInvoiceOwnerReviewSnapshot(query,invoiceId);
+    if(reviewSnapshot.companyId!==companyId) {
+      sendError(response,409,"Perusahaan Invoice berubah.");return;
+    }
+    const challenge=mintPortalInvoiceChallenge({
+      portalUser:user,invoiceId,companyId,
+      reviewDigest:invoiceOwnerReviewDigest(reviewSnapshot),
+    });
+    const handoff=createInvoiceOwnerHandoff({
+      issuer:user,invoiceId,companyId,challenge,reviewSnapshot,
+      bizportalOrigin:process.env.CUSTOMER_PORTAL_BIZPORTAL_AUTH_ORIGIN_DEV,
+    });
+    sendJson(response,200,handoff);
+    return;
+  }
+  const adminInvoiceHandoffTake = pathname.match(/^\/api\/portal\/admin\/invoices\/(\d+)\/owner-handoff\/([A-Za-z0-9_-]{43})$/);
+  if (adminInvoiceHandoffTake && request.method === "GET") {
+    const user = await requireAdmin(request,response);
+    if(!user)return;
+    if(!isInvoiceOwnerHandoffEnabled()){sendError(response,404,"Endpoint tidak tersedia.");return;}
+    const invoiceId=Number(adminInvoiceHandoffTake[1]);
+    if (isAutomaticInvoiceDevEnabled() && isAutomaticInvoicePilotInvoice(invoiceId, 1)) {
+      sendError(response,404,"Persetujuan Owner per invoice dinonaktifkan khusus untuk Order QA #108.");
+      return;
+    }
+    const result=takeInvoiceOwnerHandoff({
+      ticket:adminInvoiceHandoffTake[2],issuer:user,
+      invoiceId,
+    });
+    sendJson(response,200,result);
+    return;
+  }
+  const adminInvoiceChallengeMatch = pathname.match(/^\/api\/portal\/admin\/invoices\/(\d+)\/accounting-challenge$/);
+  if (adminInvoiceChallengeMatch && request.method === "GET") {
+    const user = await requireAdmin(request, response);
+    if (!user) return;
+    if (!isDualSuperAdminProofRequired() ||
+        process.env.CUSTOMER_PORTAL_REQUIRE_BIZPORTAL_ATTEST_DEV !== "true") {
+      sendError(response, 404, "Endpoint tidak tersedia.");
+      return;
+    }
+    const invoiceId = Number(adminInvoiceChallengeMatch[1]);
+    if (!Number.isSafeInteger(invoiceId) || invoiceId <= 0) {
+      sendError(response, 400, "Invoice tidak valid.");
+      return;
+    }
+    const result = await query(
+      `select id, company_id from public.sales_documents
+        where id=$1 and company_id in (1,3)
+          and invoice_status in ('to_invoice','invoiced')
+        limit 1`,
+      [invoiceId],
+    );
+    if (result.rows.length !== 1) {
+      sendError(response, 404, "Invoice tidak ditemukan.");
+      return;
+    }
+    if (isAutomaticInvoiceDevEnabled() &&
+        isAutomaticInvoicePilotInvoice(invoiceId, Number(result.rows[0].company_id))) {
+      sendError(response,404,"Persetujuan Owner per invoice dinonaktifkan khusus untuk Order QA #108.");
+      return;
+    }
+    const snapshot=invoiceReviewSnapshotRequired()
+      ? await readInvoiceOwnerReviewSnapshot(query,invoiceId) : null;
+    if(snapshot && snapshot.companyId!==Number(result.rows[0].company_id)) {
+      sendError(response,409,"Perusahaan Invoice berubah.");return;
+    }
+    const challenge = mintPortalInvoiceChallenge({
+      portalUser:user,invoiceId,companyId:Number(result.rows[0].company_id),
+      ...(snapshot?{reviewDigest:invoiceOwnerReviewDigest(snapshot)}:{}),
+    });
+    sendJson(response, 200, {challenge,expiresInSeconds:90});
+    return;
+  }
+  // Read-only assessment. This route never records approval, changes roles,
+  // installs relock, enables AR, or triggers an invoice.
+  if (request.method === "GET" && pathname === "/api/portal/admin/dba/approval-readiness") {
+    if (APP_ENV !== "development" || process.env.NODE_ENV !== "development") {
+      sendError(response, 404, "Route tidak tersedia.");
+      return;
+    }
+    const user = await requireAdmin(request, response);
+    if (!user) return;
+    const operation = url.searchParams.get("operation") ?? "";
+    try {
+      const assessment = await readCstDevDbaApprovalReadiness({
+        operation, portalUser: user, dbQuery: query,
+      });
+      sendJson(response, 200, assessment);
+    } catch {
+      sendError(response, 503, "Pemeriksaan identitas kanonis DBA belum tersedia.");
+    }
+    return;
+  }
+  // GET is a read-only status poll. Never use the POST issuer in dashboard polling.
+  if (request.method === "GET" && pathname === "/api/portal/admin/invoices/auto-issue-status") {
+    const user = await requireAdmin(request, response);
+    if (!user) return;
+    try {
+      const snapshot = await readDevAutoInvoiceStatus({user,dbQuery:query});
+      const {httpStatus, ...data} = snapshot;
+      sendJson(response,httpStatus,data);
+    } catch {
+      sendError(response,503,"Kesiapan Invoice DEV belum dapat diperiksa.");
+    }
+    return;
+  }
+  if (request.method === "POST" && pathname === "/api/portal/admin/invoices/auto-issue-ready") {
+    const user = await requireAdmin(request, response);
+    if (!user) return;
+    if (!isAutomaticInvoiceDevEnabled() || !isDevInvoiceScopedWriterRequested(process.env)) {
+      sendError(response, 404, "Otomatisasi invoice DEV belum tersedia.");
+      return;
+    }
+    let postSalesInvoiceWithClient = null;
+    try {
+      postSalesInvoiceWithClient = await loadDevOriginalAccountingOwner();
+      if (typeof postSalesInvoiceWithClient !== "function") {
+        sendError(response, 503, "Paket Accounting DEV belum siap atau tidak terverifikasi.");
+        return;
+      }
+    } catch {
+      sendError(response, 503, "Paket Accounting DEV belum siap atau tidak terverifikasi.");
+      return;
+    }
+    await handleAutomaticInvoiceRun({
+      request, response, user, sendJson, sendError, postSalesInvoiceWithClient,
+    });
+    return;
+  }
   const adminInvoiceActionMatch = pathname.match(/^\/api\/portal\/admin\/invoices\/(\d+)\/action$/);
   if (adminInvoiceActionMatch && request.method === "POST") {
     const user = await requireAdmin(request, response);
     if (user) {
       request.body = await readJson(request);
+      // The HTTP request cannot select the Accounting writer: only the
+      // server-side SHA-256-pinned owner is accepted after requireAdmin().
+      let postSalesInvoiceWithClient = null;
+      if (request.body?.action === "mark_invoiced") {
+        // DEV-only HTTP release gate: do not let incomplete feature-flag
+        // combinations reach the legacy Invoice status/notification handler.
+        // Reuse the reviewed three-flag company-writer readiness contract;
+        // the actual scoped writer/RLS/Owner/GL/AR still checks independently.
+        if (APP_ENV === "development"
+            && !isDevInvoiceScopedWriterRequested(process.env)) {
+          sendError(response, 503, "Invoice DEV menunggu posting atomik, bukti AR dan persetujuan Super Admin.");
+          return;
+        }
+        try {
+          postSalesInvoiceWithClient = await loadDevOriginalAccountingOwner();
+          if (process.env.CUSTOMER_PORTAL_ATOMIC_ACCOUNTING_POST_DEV === "true"
+              && typeof postSalesInvoiceWithClient !== "function") {
+            sendError(response, 503, "Paket Accounting DEV belum siap atau tidak terverifikasi.");
+            return;
+          }
+        } catch {
+          // Fail before entering the Invoice transaction if the trusted
+          // runtime package is missing, unpinned or otherwise invalid.
+          sendError(response, 503, "Paket Accounting DEV belum siap atau tidak terverifikasi.");
+          return;
+        }
+      }
       await handleAdminInvoices({
         request,
         response,
@@ -4748,6 +5067,8 @@ async function route(request, response) {
         sendJson,
         sendError,
         invoiceId: Number(adminInvoiceActionMatch[1]),
+        postSalesInvoiceWithClient,
+        verifySignedBizPortalProof: verifyIndependentBizPortalSuperAdminProof,
       });
     }
     return;
@@ -4807,7 +5128,7 @@ async function route(request, response) {
     }
     return;
   }
-  if (pathname === "/api/portal/admin/company-requests" || /^\/api\/portal\/admin\/company-requests\/\d+$/.test(pathname)) {
+  if (pathname === "/api/portal/admin/company-requests" || /^\/api\/portal\/admin\/company-requests\/\d+(?:\/self-approval-challenge)?$/.test(pathname)) {
     const user = await requireAdmin(request, response);
     if (user) {
       const body = ["POST", "PUT", "PATCH"].includes(request.method ?? "") ? await readJson(request) : {};
@@ -4815,7 +5136,7 @@ async function route(request, response) {
     }
     return;
   }
-  if (pathname === "/api/portal/admin/service-operations" || /^\/api\/portal\/admin\/service-operations\/[^/]+\/\d+(?:\/actions|\/vendor-routing)?$/.test(pathname)) {
+  if (pathname === "/api/portal/admin/service-operations" || /^\/api\/portal\/admin\/service-operations\/[^/]+\/\d+(?:\/actions|\/vendor-routing(?:\/(?:invite-link|whatsapp-readiness|send-whatsapp|whatsapp-sync|whatsapp-status))?)?$/.test(pathname)) {
     const user = await requireAdmin(request, response);
     if (user) {
       const body = ["POST", "PUT", "PATCH"].includes(request.method ?? "") ? await readJson(request) : {};
@@ -5097,6 +5418,9 @@ async function establishRuntimeReadiness() {
           onAcquired: async () => startBackgroundJobs(),
           onLost: async () => stopBackgroundJobs(),
         });
+      } else {
+        // Read provider receipts for queued DEV invites. No outbound worker.
+        startDevVendorWaStatusPoller();
       }
       return;
     } catch (error) {
@@ -5119,7 +5443,7 @@ async function startServer() {
     };
     server.once("error", onError);
     server.once("listening", onListening);
-    server.listen(PORT, "0.0.0.0");
+    server.listen(PORT, process.env.PORTAL_DEV_BIND_HOST === "127.0.0.1" ? "127.0.0.1" : "0.0.0.0");
   });
 
   server.keepAliveTimeout = Math.max(5_000, Number(process.env.PORTAL_KEEPALIVE_TIMEOUT_MS ?? 65_000));
@@ -5133,6 +5457,7 @@ async function shutdown(signal) {
   shutdownPromise = (async () => {
     runtimeState = "draining";
     console.log(`[customer-portal-api] ${signal}, draining for ${DRAIN_DELAY_MS}ms before shutdown`);
+    await stopDevVendorWaStatusPoller();
     stopBackgroundJobs();
     await stopBackgroundLeadership();
 

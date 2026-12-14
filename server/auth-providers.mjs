@@ -4,6 +4,8 @@ import nodemailer from "nodemailer";
 import { pool, query } from "./db.mjs";
 import { createSession, sessionCookies } from "./session.mjs";
 import { resolveCustomerPortalFonnteToken } from "./fonnte-config.mjs";
+import { isPortalLoginMethodAllowed } from "./dev-admin-email-otp-policy.mjs";
+import { readDevHostingerSmtpPassword } from "./dev-hostinger-smtp-credential.mjs";
 
 const APP_ENV = process.env.APP_ENV ?? process.env.NODE_ENV ?? "development";
 const IS_PRODUCTION =
@@ -448,11 +450,14 @@ export async function linkIdentity(customerId, provider, subject, dbQuery = quer
   }
 }
 
-async function loginUser(row) {
+async function loginUser(row, authMethod = null) {
   if (!row || !accountIsUsable(row)) {
     throw errorWithStatus(403, "Akun tidak aktif dan tidak dapat digunakan.");
   }
-  return loginResponse(row, createSession(row));
+  if (!isPortalLoginMethodAllowed(row, authMethod)) {
+    throw errorWithStatus(403, "Akun Admin DEV wajib login menggunakan Email OTP. Jalur password, Google, WhatsApp, dan login langsung tidak diizinkan.");
+  }
+  return loginResponse(row, createSession({ ...row, authMethod }));
 }
 
 export async function handleSignup(request, response) {
@@ -520,7 +525,7 @@ export async function handleSignup(request, response) {
 }
 
 function smtpEnvConfig() {
-  const pass = (process.env.SMTP_PASS ?? process.env.SMTP_PASSWORD ?? "").trim();
+  const pass = (process.env.SMTP_PASS || process.env.SMTP_PASSWORD || readDevHostingerSmtpPassword()).trim();
   const from = (process.env.SMTP_FROM ?? "").trim();
   const user = (process.env.SMTP_USER ?? from).trim();
   const host = (process.env.SMTP_HOST ?? process.env["SMTP-HOST"] ?? "smtp.hostinger.com").trim();
@@ -1445,7 +1450,7 @@ export async function handleEmailOtpVerify(request, response) {
     return account;
   });
 
-  const result = await loginUser(created.user);
+  const result = await loginUser(created.user, "email_otp");
   json(response, 200, { ...result, isNew: created.isNew }, { "Set-Cookie": sessionCookies(result.token) });
 }
 

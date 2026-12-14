@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { requiresInternalVendorAssignment } from "@/lib/internal-vendor-quote-readiness";
 import { getAuthHeaders } from "@/lib/auth";
+import { requiresInternalVendorAssignment } from "@/lib/internal-vendor-quote-readiness";
+import { InternalVendorQuoteDevForm } from "@/components/admin/InternalVendorQuoteDevForm";
+import { InternalVendorPoAcceptDevForm } from "@/components/admin/InternalVendorPoAcceptDevForm";
 import { useToast } from "@/hooks/use-toast";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -33,12 +35,12 @@ type Rfq = {
 type Quote = {
   id: number;
   vendorName?: string | null;
-  status: string;
-  quoteId?: number;
-  vendorId?: number;
   isInternalVendor?: boolean;
   hasVendorPhone?: boolean;
   hasActiveVendorAccount?: boolean;
+  status: string;
+  quoteId?: number;
+  vendorId?: number;
   vendorPhone?: string | null;
   vendorEmail?: string | null;
   updatedAt?: string | null;
@@ -575,10 +577,10 @@ export function MarketplaceOperationsTab() {
               <p className="mt-1 text-sm font-semibold">
                 {!queueStats
                   ? "Memuat…"
-                  : !queueStats.configured
-                    ? "Fonnte belum dikonfigurasi"
-                    : !queueStats.workerEnabled
-                      ? "Worker dinonaktifkan"
+                  : !queueStats.workerEnabled
+                    ? "Worker antrean otomatis nonaktif"
+                    : !queueStats.configured
+                      ? "Kredensial worker otomatis belum siap"
                       : queueStats.stuckOver10m > 0
                         ? `${queueStats.stuckOver10m} antrean tertahan >10m`
                         : "Worker siap"}
@@ -592,10 +594,10 @@ export function MarketplaceOperationsTab() {
           </div>
           {queueStats && (queueStats.stuckOver10m > 0 || !queueStats.configured || !queueStats.workerEnabled) && (
             <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800">
-              {!queueStats.configured
-                ? "FONNTE_TOKEN belum tersedia pada runtime Customer Portal; notifikasi WhatsApp Marketplace tidak akan dikirim."
-                : !queueStats.workerEnabled
-                  ? "CUSTOMER_PORTAL_WA_WORKER_ENABLED sedang nonaktif."
+              {!queueStats.workerEnabled
+                ? "Worker WhatsApp otomatis tidak berjalan di DEV. Undangan vendor DEV memakai CST WA Gateway lewat jalur khusus; antrean lama tidak dikirim otomatis."
+                : !queueStats.configured
+                  ? "Kredensial worker WhatsApp otomatis belum tersedia, sehingga antrean ini tidak dikirim."
                   : `Ada ${queueStats.stuckOver10m} antrean WhatsApp aktif yang berumur lebih dari 10 menit. Periksa worker/runtime sebelum melanjutkan transaksi baru.`}
               {queueStats.oldestActionable ? ` Antrean aktif tertua: ${fmtDate(queueStats.oldestActionable)}.` : ""}
             </div>
@@ -705,8 +707,8 @@ export function MarketplaceOperationsTab() {
                         <span className="ml-2 text-xs text-slate-500">#{quote.id}</span>
                         {requiresInternalVendorAssignment(quote) && (
                           <span className="mt-1 block max-w-md text-left text-xs text-amber-700">
-                            Vendor internal belum memiliki nomor WhatsApp atau akun Vendor Portal aktif.
-                            Penanggung jawab quotation perlu ditetapkan; undangan belum dapat dianggap terkirim.
+                            Vendor internal belum memiliki nomor kontak atau akun Vendor Portal aktif.
+                            Periksa penanggung jawab quotation. Status undangan belum membuktikan pengiriman.
                           </span>
                         )}
                       </span>
@@ -719,6 +721,17 @@ export function MarketplaceOperationsTab() {
                     <div className="flex items-center justify-between"><p className="font-semibold">Deal price · {selectedQuote.vendorName}</p><StatusBadge value={selectedQuote.status} /></div>
                     {selectedQuote.lines.map((line) => <div key={line.rfqLineId} className="grid grid-cols-[1fr_130px] items-center gap-2"><div><p className="text-sm">{line.itemName}</p><p className="text-xs text-slate-500">Qty {line.offeredQty} {line.unit || ""} · vendor {line.vendorUnitPrice ?? "—"}</p></div><Input type="number" min="0.01" value={line.dealUnitPrice ?? ""} onChange={(e) => updateDealLine(line.rfqLineId, e.target.value)} /></div>)}
                     <Textarea placeholder="Catatan deal / quotation" value={dealNotes} onChange={(e) => setDealNotes(e.target.value)} />
+                    {quotes.some(quote => quote.id === selectedQuote.id &&
+                      quote.isInternalVendor === true &&
+                      ["invited", "opened", "requote_requested"].includes(quote.status)) && selectedRfq && (
+                      <InternalVendorQuoteDevForm
+                        key={selectedQuote.id}
+                        rfqId={selectedRfq.rfqId}
+                        quoteId={selectedQuote.id}
+                        onSubmitted={() => { void selectRfq(selectedRfq); }}
+                      />
+                    )}
+
                     <div className="flex flex-wrap gap-2"><button className="rounded-md bg-slate-800 px-3 py-2 text-sm text-white disabled:opacity-50" disabled={working} onClick={() => void saveDealPrice()}><Wallet className="mr-1 inline h-4 w-4" />Simpan deal price</button><button className="rounded-md bg-indigo-600 px-3 py-2 text-sm text-white disabled:opacity-50" disabled={working} onClick={() => void sendToCustomer()}><Send className="mr-1 inline h-4 w-4" />Kirim ke customer</button></div>
                   </div>
                 )}
@@ -833,6 +846,19 @@ export function MarketplaceOperationsTab() {
                     );
                   })()}
                 </div>
+
+                {selectedPo.status === "issued" && (
+                  <InternalVendorPoAcceptDevForm
+                    key={selectedPo.id}
+                    poId={selectedPo.id}
+                    onAccepted={() => {
+                      setSelectedPo(current => current
+                        ? { ...current, status: "vendor_accepted", confirmedAt: new Date().toISOString() }
+                        : current);
+                      void refresh();
+                    }}
+                  />
+                )}
 
                 <div id="marketplace-payment-panel" className="rounded-lg border-2 border-indigo-200 bg-indigo-50/30 p-4 space-y-4 scroll-mt-24">
                   <div className="flex items-center justify-between gap-3">
