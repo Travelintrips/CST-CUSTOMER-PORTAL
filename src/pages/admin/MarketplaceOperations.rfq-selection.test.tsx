@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MarketplaceOperationsTab } from "./MarketplaceOperations";
 
@@ -24,11 +24,11 @@ const detail = (rfqId: number, id: number, vendorName: string) => ({
 const listPath = (id: number) => `/api/mkt/admin/rfqs/${id}/vendor-quotes`;
 const quotePath = (rfqId: number, id: number) => `/api/mkt/admin/rfqs/${rfqId}/quotes/${id}/deal-price`;
 
-function mount(routes: Record<string, () => Response | Promise<Response>>) {
+function mount(routes: Record<string, () => Response | Promise<Response>>, purchaseOrders: unknown[] = []) {
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
     const path = String(input);
     if (path === "/api/mkt/admin/rfqs") return ok([rfq(1, "QA-RFQ-A"), rfq(2, "QA-RFQ-B")]);
-    if (path === "/api/mkt/admin/purchase-orders?limit=200") return ok([]);
+    if (path === "/api/mkt/admin/purchase-orders?limit=200") return ok(purchaseOrders);
     if (path === "/api/mkt/admin/notification-queue/stats") return ok({ configured: true, workerEnabled: false });
     if (routes[path]) return routes[path]();
     throw new Error("Unexpected request: " + path);
@@ -42,6 +42,21 @@ afterEach(() => {
 });
 
 describe("Admin Marketplace RFQ and quotation selection isolation", () => {
+  it("renders RFQ approval and related PO status badges without nesting block elements inside paragraphs", async () => {
+    mount({ [listPath(1)]: () => ok([]) }, [{
+      id: 31, rfqId: 1, poNumber: "QA-PO-31", status: "issued",
+      grandTotal: 120, currency: "IDR", createdAt: "2026-12-01T00:00:00Z",
+    }]);
+    const rfqButton = await screen.findByRole("button", { name: /QA-RFQ-A/ });
+    const approval = within(rfqButton).getByText("approved", { exact: true });
+    fireEvent.click(rfqButton);
+    await screen.findByText("Belum ada quote vendor.");
+    const poStatus = screen.getByText("Status:", { exact: true }).parentElement;
+    expect(poStatus?.textContent).toContain("issued");
+    expect(approval.closest("p")).toBeNull();
+    expect(poStatus?.tagName).toBe("DIV");
+  });
+
   it("clears the previous RFQ quote, notes, and vendor-ID draft before the new RFQ is ready", async () => {
     const second = deferred<Response>();
     mount({
