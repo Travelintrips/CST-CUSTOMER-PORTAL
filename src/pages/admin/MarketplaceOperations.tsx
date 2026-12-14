@@ -665,7 +665,7 @@ export function MarketplaceOperationsTab() {
               <button key={rfq.rfqId} disabled={working} onClick={() => void selectRfq(rfq)} className={`w-full rounded-lg border p-3 text-left transition ${selectedRfq?.rfqId === rfq.rfqId ? "border-indigo-500 bg-indigo-50" : "hover:border-slate-300"}`}>
                 <div className="flex items-center justify-between gap-2"><span className="font-mono text-sm font-semibold">{rfq.rfqNumber}</span><StatusBadge value={rfq.rfqStatus} /></div>
                 <p className="mt-1 text-sm text-slate-600">{rfq.buyerCompany || rfq.buyerName || "Buyer"} · {rfq.quoteCount ?? 0} quote</p>
-                <p className="mt-1 text-xs text-slate-400">{fmtDate(rfq.createdAt)} · approval <StatusBadge value={rfq.approvalStatus} /></p>
+                <div className="mt-1 text-xs text-slate-400">{fmtDate(rfq.createdAt)} · approval <StatusBadge value={rfq.approvalStatus} /></div>
               </button>
             ))}
           </CardContent>
@@ -752,7 +752,7 @@ export function MarketplaceOperationsTab() {
                       <div className="mt-2 space-y-1 text-sm">
                         <p><span className="text-slate-500">Nomor:</span> {selectedRfqPo?.poNumber || "Belum dibuat"}</p>
                         <p><span className="text-slate-500">Total:</span> {selectedRfqPo ? fmtMoney(selectedRfqPo.grandTotal, selectedRfqPo.currency || "IDR") : "—"}</p>
-                        <p className="flex items-center gap-2"><span className="text-slate-500">Status:</span> <StatusBadge value={selectedRfqPo?.status} /></p>
+                        <div className="flex items-center gap-2"><span className="text-slate-500">Status:</span> <StatusBadge value={selectedRfqPo?.status} /></div>
                       </div>
                     </div>
                   </div>
