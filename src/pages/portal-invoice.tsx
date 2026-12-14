@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useLocation, Link, useSearch } from "wouter";
 import { isAuthenticated } from "@/lib/auth";
 import { useQuery } from "@tanstack/react-query";
@@ -73,28 +73,38 @@ export default function PortalInvoice() {
   const [detailError, setDetailError] = useState("");
   const [paymentSubmitting, setPaymentSubmitting] = useState(false);
   const [paymentMessage, setPaymentMessage] = useState("");
+  const detailVersion = useRef(0);
+  const handledDeepLink = useRef<number | null>(null);
 
   useEffect(() => {
     if (!authed) setLocation("/login");
   }, [authed, setLocation]);
 
-  const { data: invoices = [], isLoading, refetch } = useQuery<InvoiceItem[]>({
+  const { data: invoices = [], isLoading, isError, isFetching, refetch } = useQuery<InvoiceItem[]>({
     queryKey: ["portal-invoices"],
     queryFn: async () => {
       const r = await fetch("/api/portal/me/invoices", { credentials: "include" });
-      if (!r.ok) return [];
-      return r.json() as Promise<InvoiceItem[]>;
+      if (!r.ok) throw new Error("Daftar invoice gagal dimuat.");
+      const rows: unknown = await r.json();
+      if (!Array.isArray(rows)) throw new Error("Daftar invoice tidak valid.");
+      return rows as InvoiceItem[];
     },
     enabled: authed,
     staleTime: 60_000,
+    retry: false,
   });
 
   useEffect(() => {
-    if (!authed || !Number.isInteger(requestedInvoiceId) || requestedInvoiceId <= 0) return;
-    if (selected?.id === requestedInvoiceId || detailLoading === requestedInvoiceId) return;
+    if (!authed) return;
+    if (!Number.isInteger(requestedInvoiceId) || requestedInvoiceId <= 0) {
+      handledDeepLink.current = null;
+      return;
+    }
+    if (isError || paymentSubmitting || handledDeepLink.current === requestedInvoiceId) return;
     if (!invoices.some((invoice) => invoice.id === requestedInvoiceId)) return;
+    handledDeepLink.current = requestedInvoiceId;
     void openDetail(requestedInvoiceId);
-  }, [authed, requestedInvoiceId, invoices, selected?.id, detailLoading]);
+  }, [authed, requestedInvoiceId, invoices, isError, paymentSubmitting]);
 
   if (!authed) return null;
 
@@ -104,18 +114,24 @@ export default function PortalInvoice() {
 
   const dateLocale = locale.startsWith("ar") ? "ar-SA" : locale.startsWith("zh") ? "zh-CN" : locale.startsWith("fr") ? "fr-FR" : "id-ID";
 
-  async function openDetail(id: number) {
+  async function openDetail(id: number, preservePaymentMessage = false) {
+    const version = ++detailVersion.current;
+    setSelected(null);
     setDetailLoading(id);
     setDetailError("");
+    if (!preservePaymentMessage) setPaymentMessage("");
     try {
       const response = await fetch(`/api/portal/me/invoices/${id}`, { credentials: "include", cache: "no-store" });
-      const body = await response.json();
-      if (!response.ok) throw new Error(body.message ?? body.error ?? "Gagal memuat detail invoice");
+      const body = await response.json().catch(() => null);
+      if (version !== detailVersion.current) return;
+      if (!response.ok) throw new Error(body?.message ?? body?.error ?? "Gagal memuat detail invoice");
+      if (body?.id !== id) throw new Error("Detail invoice tidak sesuai dengan invoice yang dipilih.");
       setSelected(body as InvoiceDetail);
     } catch (cause) {
+      if (version !== detailVersion.current) return;
       setDetailError(cause instanceof Error ? cause.message : "Gagal memuat detail invoice");
     } finally {
-      setDetailLoading(null);
+      if (version === detailVersion.current) setDetailLoading(null);
     }
   }
 
@@ -138,7 +154,7 @@ export default function PortalInvoice() {
       if (!response.ok) throw new Error(body.message ?? "Gagal membuat payment");
       setPaymentMessage("Payment berhasil dibuat dan menunggu konfirmasi admin.");
       await refetch();
-      await openDetail(selected.id);
+      await openDetail(selected.id, true);
     } catch (cause) {
       setPaymentMessage(cause instanceof Error ? cause.message : "Gagal membuat payment");
     } finally {
@@ -162,7 +178,7 @@ export default function PortalInvoice() {
             <h1 className="text-3xl font-bold text-slate-900">{t("portalInvoice.title")}</h1>
             <p className="text-slate-500 mt-1">{t("portalInvoice.subtitle")}</p>
           </div>
-          {unpaidTotal > 0 && (
+          {!isError && unpaidTotal > 0 && (
             <div className="flex items-center gap-2 px-4 py-2.5 bg-orange-50 border border-orange-200 rounded-xl">
               <AlertCircle className="h-4 w-4 text-orange-600 shrink-0" />
               <div>
@@ -182,6 +198,13 @@ export default function PortalInvoice() {
           {isLoading ? (
             <div className="space-y-3 p-6">
               {[1,2,3].map(i => <div key={i} className="h-16 bg-slate-100 rounded-xl animate-pulse" />)}
+            </div>
+          ) : isError ? (
+            <div role="alert" className="space-y-3 p-6 text-sm text-red-700">
+              <p>Daftar invoice gagal dimuat. Coba lagi.</p>
+              <Button type="button" variant="outline" disabled={isFetching} onClick={() => void refetch()}>
+                Muat ulang daftar invoice
+              </Button>
             </div>
           ) : invoices.length > 0 ? (
             <div className="divide-y divide-slate-100">
@@ -225,7 +248,7 @@ export default function PortalInvoice() {
                       size="sm"
                       variant="outline"
                       onClick={() => void openDetail(inv.id)}
-                      disabled={detailLoading === inv.id}
+                      disabled={paymentSubmitting || detailLoading === inv.id}
                       className="text-[12px] h-8 px-3 gap-1.5 shrink-0"
                     >
                       {detailLoading === inv.id ? "Memuat…" : "Lihat detail"}
@@ -251,8 +274,18 @@ export default function PortalInvoice() {
         </div>
 
         {detailError && (
-          <div className="mt-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
+          <div role="alert" className="mt-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
             {detailError}
+          </div>
+        )}
+
+        {paymentMessage && (
+          <div role="status" className={`mt-4 rounded-lg px-4 py-3 text-sm ${
+            paymentMessage.includes("berhasil")
+              ? "bg-emerald-50 text-emerald-700 border border-emerald-200"
+              : "bg-red-50 text-red-700 border border-red-200"
+          }`}>
+            {paymentMessage}
           </div>
         )}
 
@@ -265,7 +298,13 @@ export default function PortalInvoice() {
               </div>
               <button
                 type="button"
-                onClick={() => { setSelected(null); setPaymentMessage(""); setLocation("/portal-invoice"); }}
+                disabled={paymentSubmitting}
+                onClick={() => {
+                  ++detailVersion.current;
+                  setSelected(null);
+                  setPaymentMessage("");
+                  setLocation("/portal-invoice");
+                }}
                 className="text-sm text-slate-500 hover:text-slate-800"
               >
                 Tutup
@@ -309,16 +348,6 @@ export default function PortalInvoice() {
                       </span>
                     </div>
                   ))}
-                </div>
-              )}
-
-              {paymentMessage && (
-                <div className={`rounded-lg px-4 py-3 text-sm ${
-                  paymentMessage.includes("berhasil")
-                    ? "bg-emerald-50 text-emerald-700 border border-emerald-200"
-                    : "bg-red-50 text-red-700 border border-red-200"
-                }`}>
-                  {paymentMessage}
                 </div>
               )}
 
