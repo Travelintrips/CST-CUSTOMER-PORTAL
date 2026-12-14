@@ -228,6 +228,10 @@ export function MarketplaceOperationsTab() {
   const [rfqs, setRfqs] = useState<Rfq[]>([]);
   const [purchaseOrders, setPurchaseOrders] = useState<PurchaseOrder[]>([]);
   const [selectedRfq, setSelectedRfq] = useState<Rfq | null>(null);
+  const rfqRequestVersion = useRef(0);
+  const quoteRequestVersion = useRef(0);
+  const [rfqDetailState, setRfqDetailState] = useState<"idle" | "loading" | "ready" | "error">("idle");
+  const [quoteDetailState, setQuoteDetailState] = useState<"idle" | "loading" | "ready" | "error">("idle");
   const [quotes, setQuotes] = useState<Quote[]>([]);
   const [selectedQuote, setSelectedQuote] = useState<QuoteDetail | null>(null);
   const [selectedPo, setSelectedPo] = useState<PurchaseOrder | null>(null);
@@ -284,25 +288,49 @@ export function MarketplaceOperationsTab() {
   };
 
   const selectRfq = async (rfq: Rfq) => {
+    const version = ++rfqRequestVersion.current;
+    ++quoteRequestVersion.current;
     setSelectedRfq(rfq);
+    setQuotes([]);
     setSelectedQuote(null);
+    setVendorIds("");
+    setDealNotes("");
+    setRfqDetailState("loading");
+    setQuoteDetailState("idle");
     try {
       const result = await api<Quote[]>(`/api/mkt/admin/rfqs/${rfq.rfqId}/vendor-quotes`);
+      if (version !== rfqRequestVersion.current) return;
       setQuotes(result);
+      setRfqDetailState("ready");
     } catch (error) {
+      if (version !== rfqRequestVersion.current) return;
+      setRfqDetailState("error");
       toast({ title: "Quote gagal dimuat", description: (error as Error).message, variant: "destructive" });
     }
   };
 
   const selectQuote = async (quote: Quote) => {
-    if (!selectedRfq) return;
+    if (!selectedRfq || rfqDetailState !== "ready" || working || !quotes.some(row => row.id === quote.id)) return;
+    const rfqId = selectedRfq.rfqId;
+    const rfqVersion = rfqRequestVersion.current;
+    const version = ++quoteRequestVersion.current;
+    setSelectedQuote(null);
+    setDealNotes("");
+    setQuoteDetailState("loading");
     try {
       const result = await api<QuoteDetail>(
-        `/api/mkt/admin/rfqs/${selectedRfq.rfqId}/quotes/${quote.id}/deal-price`,
+        `/api/mkt/admin/rfqs/${rfqId}/quotes/${quote.id}/deal-price`,
       );
+      if (rfqVersion !== rfqRequestVersion.current || version !== quoteRequestVersion.current) return;
+      if (result.rfqId !== rfqId || result.id !== quote.id) {
+        throw new Error("Detail quotation tidak sesuai dengan RFQ dan quote yang dipilih.");
+      }
       setSelectedQuote(result);
       setDealNotes(result.negotiatedNotes ?? result.notes ?? "");
+      setQuoteDetailState("ready");
     } catch (error) {
+      if (rfqVersion !== rfqRequestVersion.current || version !== quoteRequestVersion.current) return;
+      setQuoteDetailState("error");
       toast({ title: "Harga deal gagal dimuat", description: (error as Error).message, variant: "destructive" });
     }
   };
@@ -317,7 +345,8 @@ export function MarketplaceOperationsTab() {
   };
 
   const saveDealPrice = async () => {
-    if (!selectedRfq || !selectedQuote) return;
+    if (working || rfqDetailState !== "ready" || quoteDetailState !== "ready" ||
+        !selectedRfq || !selectedQuote || selectedQuote.rfqId !== selectedRfq.rfqId) return;
     await run(async () => {
       await api(`/api/mkt/admin/rfqs/${selectedRfq.rfqId}/quotes/${selectedQuote.id}/deal-price`, {
         method: "PUT",
@@ -335,7 +364,7 @@ export function MarketplaceOperationsTab() {
   };
 
   const approveAndInvite = async () => {
-    if (!selectedRfq) return;
+    if (working || rfqDetailState !== "ready" || !selectedRfq) return;
     const ids = vendorIds.split(",").map((value) => Number(value.trim())).filter((value) => Number.isInteger(value) && value > 0);
     if (ids.length === 0) {
       toast({ title: "Isi minimal satu Vendor ID", variant: "destructive" });
@@ -351,7 +380,8 @@ export function MarketplaceOperationsTab() {
   };
 
   const sendToCustomer = async () => {
-    if (!selectedRfq || !selectedQuote) return;
+    if (working || rfqDetailState !== "ready" || quoteDetailState !== "ready" ||
+        !selectedRfq || !selectedQuote || selectedQuote.rfqId !== selectedRfq.rfqId) return;
     await run(async () => {
       await api(`/api/mkt/admin/rfqs/${selectedRfq.rfqId}/send-to-customer`, {
         method: "POST",
@@ -537,6 +567,10 @@ export function MarketplaceOperationsTab() {
     }, "POD tersimpan");
   };
 
+  // Capture the displayed selection for child-form callbacks. A completed
+  // submission from an unmounted form must not reopen an old RFQ.
+  const displayedRfqVersion = rfqRequestVersion.current;
+  const displayedQuoteVersion = quoteRequestVersion.current;
   const selectedPoShipment = shipments[0];
   const selectedRfqPo = useMemo(
     () => selectedRfq ? purchaseOrders.find((po) => po.rfqId === selectedRfq.rfqId) ?? null : null,
@@ -607,7 +641,7 @@ export function MarketplaceOperationsTab() {
           <CardHeader><CardTitle className="text-base">RFQ & quotation</CardTitle><CardDescription>Approve/invite vendor, review quote, set deal price, lalu kirim ke customer.</CardDescription></CardHeader>
           <CardContent className="space-y-3">
             {loading ? <div className="flex justify-center py-8"><Loader2 className="h-5 w-5 animate-spin" /></div> : rfqs.length === 0 ? <p className="text-sm text-slate-500">Belum ada RFQ.</p> : rfqs.map((rfq) => (
-              <button key={rfq.rfqId} onClick={() => void selectRfq(rfq)} className={`w-full rounded-lg border p-3 text-left transition ${selectedRfq?.rfqId === rfq.rfqId ? "border-indigo-500 bg-indigo-50" : "hover:border-slate-300"}`}>
+              <button key={rfq.rfqId} disabled={working} onClick={() => void selectRfq(rfq)} className={`w-full rounded-lg border p-3 text-left transition ${selectedRfq?.rfqId === rfq.rfqId ? "border-indigo-500 bg-indigo-50" : "hover:border-slate-300"}`}>
                 <div className="flex items-center justify-between gap-2"><span className="font-mono text-sm font-semibold">{rfq.rfqNumber}</span><StatusBadge value={rfq.rfqStatus} /></div>
                 <p className="mt-1 text-sm text-slate-600">{rfq.buyerCompany || rfq.buyerName || "Buyer"} · {rfq.quoteCount ?? 0} quote</p>
                 <p className="mt-1 text-xs text-slate-400">{fmtDate(rfq.createdAt)} · approval <StatusBadge value={rfq.approvalStatus} /></p>
@@ -619,7 +653,14 @@ export function MarketplaceOperationsTab() {
         <Card>
           <CardHeader><CardTitle className="text-base">{selectedRfq ? `Operasi ${selectedRfq.rfqNumber}` : "Pilih RFQ"}</CardTitle></CardHeader>
           <CardContent className="space-y-4">
-            {!selectedRfq ? <p className="text-sm text-slate-500">Pilih RFQ di sebelah kiri untuk melihat quote dan menjalankan aksi.</p> : (
+            {!selectedRfq ? <p className="text-sm text-slate-500">Pilih RFQ di sebelah kiri untuk melihat quote dan menjalankan aksi.</p> : rfqDetailState === "loading" ? (
+              <p role="status" className="text-sm text-slate-500">Memuat daftar quotation…</p>
+            ) : rfqDetailState !== "ready" ? (
+              <div role="alert" className="space-y-2 rounded-md border border-red-200 p-3 text-sm text-red-700">
+                <p>Daftar quotation gagal dimuat. Aksi RFQ dinonaktifkan sampai data tersedia.</p>
+                <button type="button" disabled={working} onClick={() => void selectRfq(selectedRfq)} className="rounded-md border px-3 py-2">Muat ulang daftar quotation</button>
+              </div>
+            ) : (
               <>
                 <div className="grid gap-3 md:grid-cols-2">
                   {["customer_review", "awarded"].includes(selectedRfq.rfqStatus) && (selectedQuote || selectedRfqPo) ? (
@@ -698,12 +739,14 @@ export function MarketplaceOperationsTab() {
                 <div className="space-y-2">
                   <p className="text-sm font-semibold">Vendor quotes</p>
                   {quotes.length === 0 ? <p className="text-sm text-slate-500">Belum ada quote vendor.</p> : quotes.map((quote) => (
-                    <button key={quote.id} onClick={() => void selectQuote(quote)} className={`flex w-full items-center justify-between rounded-md border p-2 text-left ${selectedQuote?.id === quote.id ? "border-indigo-500 bg-indigo-50" : ""}`}>
+                    <button key={quote.id} disabled={working} onClick={() => void selectQuote(quote)} className={`flex w-full items-center justify-between rounded-md border p-2 text-left ${selectedQuote?.id === quote.id ? "border-indigo-500 bg-indigo-50" : ""}`}>
                       <span><span className="font-medium">{quote.vendorName || `Quote #${quote.id}`}</span><span className="ml-2 text-xs text-slate-500">#{quote.id}</span></span><StatusBadge value={quote.status} />
                     </button>
                   ))}
                 </div>
-                {selectedQuote && (
+                {quoteDetailState === "loading" && <p role="status" className="text-sm text-slate-500">Memuat detail quotation…</p>}
+                {quoteDetailState === "error" && <p role="alert" className="text-sm text-red-700">Detail quotation gagal dimuat. Pilih ulang quotation untuk mencoba lagi.</p>}
+                {quoteDetailState === "ready" && selectedQuote?.rfqId === selectedRfq.rfqId && (
                   <div className="rounded-lg border bg-slate-50 p-3 space-y-3">
                     <div className="flex items-center justify-between"><p className="font-semibold">Deal price · {selectedQuote.vendorName}</p><StatusBadge value={selectedQuote.status} /></div>
                     {selectedQuote.lines.map((line) => <div key={line.rfqLineId} className="grid grid-cols-[1fr_130px] items-center gap-2"><div><p className="text-sm">{line.itemName}</p><p className="text-xs text-slate-500">Qty {line.offeredQty} {line.unit || ""} · vendor {line.vendorUnitPrice ?? "—"}</p></div><Input type="number" min="0.01" value={line.dealUnitPrice ?? ""} onChange={(e) => updateDealLine(line.rfqLineId, e.target.value)} /></div>)}
@@ -715,7 +758,12 @@ export function MarketplaceOperationsTab() {
                         key={selectedQuote.id}
                         rfqId={selectedRfq.rfqId}
                         quoteId={selectedQuote.id}
-                        onSubmitted={() => { void selectRfq(selectedRfq); }}
+                        onSubmitted={() => {
+                          if (displayedRfqVersion === rfqRequestVersion.current &&
+                              displayedQuoteVersion === quoteRequestVersion.current) {
+                            void selectRfq(selectedRfq);
+                          }
+                        }}
                       />
                     )}
 
