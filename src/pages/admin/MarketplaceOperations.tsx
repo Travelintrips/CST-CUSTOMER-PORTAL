@@ -158,6 +158,7 @@ type PaymentView = {
 };
 type Shipment = {
   id: number;
+  poId: number;
   shipmentNumber: string;
   shipmentStatus: string;
   shipmentType: string | null;
@@ -234,6 +235,8 @@ export function MarketplaceOperationsTab() {
   const [quotes, setQuotes] = useState<Quote[]>([]);
   const [selectedQuote, setSelectedQuote] = useState<QuoteDetail | null>(null);
   const [selectedPo, setSelectedPo] = useState<PurchaseOrder | null>(null);
+  const poRequestVersion = useRef(0);
+  const [poDetailState, setPoDetailState] = useState<"idle" | "loading" | "ready" | "error">("idle");
   const [shipments, setShipments] = useState<Shipment[]>([]);
   const [shipmentItems, setShipmentItems] = useState<ShipmentItem[]>([]);
   const [payment, setPayment] = useState<PaymentView | null>(null);
@@ -365,23 +368,38 @@ export function MarketplaceOperationsTab() {
   };
 
   const selectPo = async (po: PurchaseOrder) => {
+    const version = ++poRequestVersion.current;
     setSelectedPo(po);
+    setPoDetailState("loading");
+    // Never leave another PO's evidence, shipment or editable drafts visible.
+    setShipments([]);
+    setShipmentItems([]);
+    setPayment(null);
+    setPaymentTermDraft("");
+    setPaymentDpPercentDraft("30");
+    setPaymentRejectReason("");
     try {
       const [result, paymentResult] = await Promise.all([
         api<Shipment[]>(`/api/mkt/admin/purchase-orders/${po.id}/shipments`),
         api<PaymentView>(`/api/mkt/admin/purchase-orders/${po.id}/payment`),
       ]);
+      if (version !== poRequestVersion.current) return;
+      if (paymentResult.poId !== po.id || result.some(shipment => shipment.poId !== po.id)) {
+        throw new Error("Detail transaksi tidak sesuai dengan PO yang dipilih.");
+      }
+      const detail = result[0]
+        ? await api<{ items: ShipmentItem[] }>(`/api/mkt/admin/shipments/${result[0].id}`)
+        : null;
+      if (version !== poRequestVersion.current) return;
       setShipments(result);
+      setShipmentItems(detail?.items ?? []);
       setPayment(paymentResult);
       setPaymentTermDraft(paymentResult.paymentTermCode ?? "");
       setPaymentDpPercentDraft(String(paymentResult.paymentDpPercent ?? 30));
-      if (result[0]) {
-        const detail = await api<{ items: ShipmentItem[] }>(`/api/mkt/admin/shipments/${result[0].id}`);
-        setShipmentItems(detail.items ?? []);
-      } else {
-        setShipmentItems([]);
-      }
+      setPoDetailState("ready");
     } catch (error) {
+      if (version !== poRequestVersion.current) return;
+      setPoDetailState("error");
       toast({ title: "Detail PO gagal dimuat", description: (error as Error).message, variant: "destructive" });
     }
   };
@@ -745,12 +763,19 @@ export function MarketplaceOperationsTab() {
         <CardHeader><CardTitle className="text-base">Purchase orders & fulfillment</CardTitle><CardDescription>Admin memantau alur canonical Customer → Vendor → Customer. Fulfillment normal dijalankan vendor pada shipment yang dipilih customer; admin menangani monitoring dan exception.</CardDescription></CardHeader>
         <CardContent className="grid gap-5 xl:grid-cols-[minmax(0,0.9fr)_minmax(0,1.4fr)]">
           <div className="space-y-2">
-            {purchaseOrders.length === 0 ? <p className="text-sm text-slate-500">Belum ada PO.</p> : purchaseOrders.map((po) => <button key={po.id} onClick={() => void selectPo(po)} className={`flex w-full items-center justify-between rounded-lg border p-3 text-left ${selectedPo?.id === po.id ? "border-indigo-500 bg-indigo-50" : ""}`}><span><span className="block font-mono text-sm font-semibold">{po.poNumber}</span><span className="text-xs text-slate-500">{po.vendorNameSnapshot || po.vendorName || "Vendor"} · {po.grandTotal}</span></span><StatusBadge value={po.status} /></button>)}
+            {purchaseOrders.length === 0 ? <p className="text-sm text-slate-500">Belum ada PO.</p> : purchaseOrders.map((po) => <button key={po.id} disabled={working} onClick={() => void selectPo(po)} className={`flex w-full items-center justify-between rounded-lg border p-3 text-left ${selectedPo?.id === po.id ? "border-indigo-500 bg-indigo-50" : ""}`}><span><span className="block font-mono text-sm font-semibold">{po.poNumber}</span><span className="text-xs text-slate-500">{po.vendorNameSnapshot || po.vendorName || "Vendor"} · {po.grandTotal}</span></span><StatusBadge value={po.status} /></button>)}
           </div>
           <div className="space-y-4">
 
             {!selectedPo ? (
               <p className="text-sm text-slate-500">Pilih PO untuk melihat siapa yang harus melakukan langkah berikutnya.</p>
+            ) : poDetailState === "loading" ? (
+              <p role="status" className="text-sm text-slate-500">Memuat detail PO…</p>
+            ) : poDetailState !== "ready" ? (
+              <div role="alert" className="space-y-2 rounded-md border border-red-200 p-3 text-sm text-red-700">
+                <p>Detail PO gagal dimuat. Aksi transaksi dinonaktifkan sampai detail tersedia.</p>
+                <button type="button" disabled={working} onClick={() => void selectPo(selectedPo)} className="rounded-md border px-3 py-2">Muat ulang detail PO</button>
+              </div>
             ) : (
               <>
                 <div className="rounded-lg border border-indigo-200 bg-indigo-50 p-4">
@@ -852,7 +877,7 @@ export function MarketplaceOperationsTab() {
                     key={selectedPo.id}
                     poId={selectedPo.id}
                     onAccepted={() => {
-                      setSelectedPo(current => current
+                      setSelectedPo(current => current?.id === selectedPo.id
                         ? { ...current, status: "vendor_accepted", confirmedAt: new Date().toISOString() }
                         : current);
                       void refresh();
