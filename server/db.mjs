@@ -55,7 +55,39 @@ const commonConnectionOptions = {
   })(),
 };
 
+// DEV direct connections share a static DSN for the lifetime of this process.
+// Serialize handshakes (not queries) so concurrent probes cannot multiply a
+// rejected login. A corrected DSN takes effect when the DEV service reloads.
+const guardDevLogin = !isProduction && APP_ENV === "development" &&
+  process.env.CUSTOMER_PORTAL_DEV_DIRECT_IPV6 === "true" &&
+  commonConnectionOptions.ssl.servername === "db.xssrfshdrtdfupgqwfdw.supabase.co";
+
+let loginRejected = false;
+let previousHandshake = Promise.resolve();
+class DevDirectClient extends Client {
+  connect(callback) {
+    const result = previousHandshake.then(async () => {
+      if (loginRejected) {
+        throw Object.assign(new Error("DEV_DATABASE_LOGIN_REJECTED_RELOAD_REQUIRED"), {
+          code: "28P01",
+        });
+      }
+      try {
+        return await super.connect();
+      } catch (error) {
+        if (error?.code === "28P01" || error?.code === "28000") loginRejected = true;
+        throw error;
+      }
+    });
+    previousHandshake = result.then(() => {}, () => {});
+    if (typeof callback !== "function") return result;
+    result.then(() => callback(null), (error) => callback(error));
+  }
+}
+const DatabaseClient = guardDevLogin ? DevDirectClient : Client;
+
 export const pool = new Pool({
+  ...(guardDevLogin ? { Client: DatabaseClient } : {}),
   ...commonConnectionOptions,
   max: effectivePoolSize,
   min: 0,
@@ -63,7 +95,7 @@ export const pool = new Pool({
 });
 
 export function createDedicatedDatabaseClient() {
-  return new Client(commonConnectionOptions);
+  return new DatabaseClient(commonConnectionOptions);
 }
 
 function isReadOnlySql(sql) {
