@@ -94,6 +94,18 @@ export const pool = new Pool({
   idleTimeoutMillis: 30_000,
 });
 
+// pg-pool already evicts a failed idle client before emitting this event.
+// Never log the error object (it includes the client) or reconnect here.
+if (
+  !isProduction && APP_ENV === "development" &&
+  process.env.CUSTOMER_PORTAL_DEV_DIRECT_IPV6 === "true" &&
+  commonConnectionOptions.ssl.servername === "db.xssrfshdrtdfupgqwfdw.supabase.co"
+) {
+  pool.on("error", (error) => {
+    console.warn(error?.code === "ETIMEDOUT" ? "DEV_DB_IDLE_CLIENT_TIMEOUT" : "DEV_DB_IDLE_CLIENT_REMOVED");
+  });
+}
+
 export function createDedicatedDatabaseClient() {
   return new DatabaseClient(commonConnectionOptions);
 }
