@@ -76,6 +76,8 @@ export async function runOperationalHealthCheck() {
          to_regclass('public.portal_operational_checks') is not null as operational_checks`,
     );
     details.schema = schema.rows[0] ?? {};
+    if (!Object.keys(details.schema).length || Object.values(details.schema).some((present) => present !== true)) status = "degraded";
+    if (IS_PRODUCTION && !/^[a-f0-9]{40}$/.test(RELEASE_ID())) status = "degraded";
 
     const caps = await authCapabilities();
     details.auth = {

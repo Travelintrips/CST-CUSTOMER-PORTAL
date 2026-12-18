@@ -505,7 +505,10 @@ describe("standalone Customer Portal API boundary", () => {
     const hostinger = readFileSync(join(process.cwd(), "scripts/prepare-hostinger.mjs"), "utf8");
     expect(server).toContain('releaseId: process.env.PORTAL_RELEASE_ID ?? "local-development"');
     expect(hostinger).toContain("process.env.GITHUB_SHA");
-    expect(hostinger).toContain('process.env.PORTAL_RELEASE_ID ||= ${JSON.stringify(releaseId)}');
+    expect(hostinger).toContain('process.env.PORTAL_RELEASE_ID = ${JSON.stringify(releaseId)}');
+    expect(hostinger.indexOf("await loadSecrets(process.env)")).toBeLessThan(
+      hostinger.indexOf("process.env.PORTAL_RELEASE_ID ="),
+    );
     expect(workflow).toContain('expected_sha="${GITHUB_SHA}"');
     expect(workflow).toContain('release_id="$(printf');
     expect(workflow).toContain('if [ "$release_id" = "$expected_sha" ]; then');

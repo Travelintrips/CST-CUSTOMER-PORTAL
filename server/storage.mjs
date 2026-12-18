@@ -1,3 +1,4 @@
+import { matchesDocumentSignature } from "./portal-security-contract.mjs";
 import crypto from "node:crypto";
 import { createClient } from "@supabase/supabase-js";
 import WebSocket from "ws";
@@ -193,6 +194,16 @@ export function validateDocumentFile(file, { ocr = false } = {}) {
   return { mimeType, size };
 }
 
+async function validatedDocumentBytes(file, mimeType, size) {
+  const buffer = Buffer.from(await file.arrayBuffer());
+  if (buffer.length !== size || !matchesDocumentSignature(buffer, mimeType)) {
+    const error = new Error("Isi file dokumen tidak sesuai format yang diklaim.");
+    error.statusCode = 415;
+    throw error;
+  }
+  return buffer;
+}
+
 export function documentType(value) {
   const type = String(value || "").trim().toLowerCase();
   if (!ALLOWED_DOCUMENT_TYPES.has(type)) {
@@ -219,7 +230,7 @@ export async function uploadOrderDocument({ customerId, companyId, file }) {
   const { mimeType, size } = validateDocumentFile(file);
   const storage = client();
   await ensurePrivateBucket(storage);
-  const buffer = Buffer.from(await file.arrayBuffer());
+  const buffer = await validatedDocumentBytes(file, mimeType, size);
   const path = `${customerObjectPrefix(customerId, companyId)}/order-documents/${crypto.randomUUID()}-${safeFileName(file.name || `document.${extensionForMime(mimeType)}`)}`;
   const { error } = await storage.supabase.storage.from(storage.bucket).upload(path, buffer, {
     contentType: mimeType,
@@ -243,7 +254,7 @@ export async function uploadDocument({ customerId, companyId, documentType: type
   const { mimeType, size } = validateDocumentFile(file);
   const storage = client();
   await ensurePrivateBucket(storage);
-  const buffer = Buffer.from(await file.arrayBuffer());
+  const buffer = await validatedDocumentBytes(file, mimeType, size);
   const path = `${customerObjectPrefix(customerId, companyId)}/${normalizedType}/${crypto.randomUUID()}-${safeFileName(file.name || `document.${extensionForMime(mimeType)}`)}`;
   const { error } = await storage.supabase.storage.from(storage.bucket).upload(path, buffer, {
     contentType: mimeType,
@@ -269,7 +280,7 @@ export async function uploadVendorFeaturedPaymentProof({ vendorId, requestId, fi
   const path = `vendor-featured-payment-proofs/vendor-${Number(vendorId)}/request-${Number(requestId)}/${crypto.randomUUID()}-${safeFileName(file.name || `proof.${extensionForMime(mimeType)}`)}`;
   const { error } = await storage.supabase.storage.from(storage.bucket).upload(
     path,
-    Buffer.from(await file.arrayBuffer()),
+    await validatedDocumentBytes(file, mimeType, size),
     { contentType: mimeType, cacheControl: "0", upsert: false },
   );
   if (error) {
@@ -308,7 +319,7 @@ export async function uploadMarketplacePod({ poId, shipmentId, file }) {
   const path = `marketplace-pod/po-${Number(poId)}/shipment-${Number(shipmentId)}/${crypto.randomUUID()}-${safeFileName(file.name || `pod.${extensionForMime(mimeType)}`)}`;
   const { error } = await storage.supabase.storage.from(storage.bucket).upload(
     path,
-    Buffer.from(await file.arrayBuffer()),
+    await validatedDocumentBytes(file, mimeType, size),
     { contentType: mimeType, cacheControl: "0", upsert: false },
   );
   if (error) {
@@ -348,7 +359,7 @@ export async function uploadTruckingPaymentProof({ bookingId, file }) {
   const path = `trucking-payment-proofs/booking-${Number(bookingId)}/${crypto.randomUUID()}-${safeFileName(file.name || `proof.${extensionForMime(mimeType)}`)}`;
   const { error } = await storage.supabase.storage.from(storage.bucket).upload(
     path,
-    Buffer.from(await file.arrayBuffer()),
+    await validatedDocumentBytes(file, mimeType, size),
     { contentType: mimeType, cacheControl: "0", upsert: false },
   );
   if (error) {
@@ -387,7 +398,7 @@ export async function uploadTruckingPod({ bookingId, stopId, file }) {
   const path = `trucking-pod/booking-${Number(bookingId)}/stop-${Number(stopId)}/${crypto.randomUUID()}-${safeFileName(file.name || `pod.${extensionForMime(mimeType)}`)}`;
   const { error } = await storage.supabase.storage.from(storage.bucket).upload(
     path,
-    Buffer.from(await file.arrayBuffer()),
+    await validatedDocumentBytes(file, mimeType, size),
     { contentType: mimeType, cacheControl: "0", upsert: false },
   );
   if (error) {
@@ -426,7 +437,7 @@ export async function uploadMarketplacePaymentProof({ poId, file }) {
   const path = `marketplace-payment-proofs/po-${Number(poId)}/${crypto.randomUUID()}-${safeFileName(file.name || `proof.${extensionForMime(mimeType)}`)}`;
   const { error } = await storage.supabase.storage.from(storage.bucket).upload(
     path,
-    Buffer.from(await file.arrayBuffer()),
+    await validatedDocumentBytes(file, mimeType, size),
     { contentType: mimeType, cacheControl: "0", upsert: false },
   );
   if (error) {
@@ -476,7 +487,7 @@ export async function uploadPaymentProof({ token, file }) {
   const path = `payment-proofs/${tokenHash}/${crypto.randomUUID()}-${safeFileName(file.name || `proof.${extensionForMime(mimeType)}`)}`;
   const { error } = await storage.supabase.storage.from(storage.bucket).upload(
     path,
-    Buffer.from(await file.arrayBuffer()),
+    await validatedDocumentBytes(file, mimeType, size),
     { contentType: mimeType, cacheControl: "0", upsert: false },
   );
   if (error) {
@@ -1305,8 +1316,8 @@ function mergeVisionAndTesseract(vision, tesseract) {
 }
 
 export async function ocrKtp(file) {
-  const { mimeType } = validateDocumentFile(file, { ocr: true });
-  const imageBuffer = Buffer.from(await file.arrayBuffer());
+  const { mimeType, size } = validateDocumentFile(file, { ocr: true });
+  const imageBuffer = await validatedDocumentBytes(file, mimeType, size);
 
   const vision = await ocrKtpWithVision({ imageBuffer, mimeType });
 
@@ -1406,7 +1417,7 @@ export async function uploadAiChatDocument({ file }) {
   const path = `ai-chat-documents/${new Date().toISOString().slice(0, 10)}/${crypto.randomUUID()}-${safeFileName(file.name || `document.${extensionForMime(mimeType)}`)}`;
   const { error } = await storage.supabase.storage.from(storage.bucket).upload(
     path,
-    Buffer.from(await file.arrayBuffer()),
+    await validatedDocumentBytes(file, mimeType, size),
     { contentType: mimeType, cacheControl: "0", upsert: false },
   );
   if (error) {

@@ -1,10 +1,11 @@
 import pg from "pg";
+import { databaseConnectionConfig } from "./portal-security-contract.mjs";
 
 const { Client, Pool } = pg;
 
 const APP_ENV = process.env.APP_ENV ?? process.env.NODE_ENV ?? "development";
 const isProduction =
-  APP_ENV === "production" || process.env.NODE_ENV === "production";
+  APP_ENV === "production" || process.env.NODE_ENV === "production" || process.env.REPLIT_DEPLOYMENT === "1";
 
 const connectionCandidates = isProduction
   ? [
@@ -13,8 +14,6 @@ const connectionCandidates = isProduction
     ]
   : [
       ["SUPABASE_DATABASE_URL_DEV", process.env.SUPABASE_DATABASE_URL_DEV],
-      ["SUPABASE_PG_URL", process.env.SUPABASE_PG_URL],
-      ["SUPABASE_DATABASE_URL", process.env.SUPABASE_DATABASE_URL],
     ];
 
 const selectedConnection = connectionCandidates.find(([, value]) => Boolean(value));
@@ -26,7 +25,7 @@ if (!connectionString) {
   throw new Error(
     isProduction
       ? "Customer Portal API production requires SUPABASE_DATABASE_URL or SUPABASE_PG_URL."
-      : "Customer Portal API development requires SUPABASE_DATABASE_URL_DEV, SUPABASE_PG_URL, or SUPABASE_DATABASE_URL.",
+      : "Customer Portal API development requires SUPABASE_DATABASE_URL_DEV.",
   );
 }
 
@@ -37,11 +36,10 @@ const requestedPoolSize = Math.max(
 const effectivePoolSize = isProduction ? Math.min(2, requestedPoolSize) : Math.min(8, requestedPoolSize);
 
 const commonConnectionOptions = {
-  connectionString,
+  ...databaseConnectionConfig(connectionString),
   connectionTimeoutMillis: 10_000,
   keepAlive: true,
   keepAliveInitialDelayMillis: 10_000,
-  ssl: { rejectUnauthorized: false },
 };
 
 export const pool = new Pool({
@@ -49,6 +47,11 @@ export const pool = new Pool({
   max: effectivePoolSize,
   min: 0,
   idleTimeoutMillis: 30_000,
+});
+
+// pg-pool already removes a failed idle client; never crash or log client/DSN.
+pool.on("error", (error) => {
+  console.warn("[customer-portal-api] idle database client removed", error?.code === "ETIMEDOUT" ? "timeout" : "connection_error");
 });
 
 export function createDedicatedDatabaseClient() {

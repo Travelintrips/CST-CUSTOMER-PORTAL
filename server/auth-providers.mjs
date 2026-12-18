@@ -3,6 +3,7 @@ import bcrypt from "bcryptjs";
 import nodemailer from "nodemailer";
 import { pool, query } from "./db.mjs";
 import { createSession, sessionCookies } from "./session.mjs";
+import { isIsolatedTestAuthEnabled } from "./portal-security-contract.mjs";
 import { resolveCustomerPortalFonnteToken } from "./fonnte-config.mjs";
 
 const APP_ENV = process.env.APP_ENV ?? process.env.NODE_ENV ?? "development";
@@ -10,7 +11,7 @@ const IS_PRODUCTION =
   APP_ENV === "production" ||
   process.env.NODE_ENV === "production" ||
   process.env.REPLIT_DEPLOYMENT === "1";
-const SAFE_DEV_AUTH = !IS_PRODUCTION && process.env.REPLIT_DEPLOYMENT !== "1";
+const SAFE_DEV_AUTH = isIsolatedTestAuthEnabled();
 const OTP_TTL_MS = 10 * 60 * 1000;
 const WA_OTP_TTL_MS = 5 * 60 * 1000;
 const OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
@@ -1009,24 +1010,7 @@ export async function authCapabilities() {
     runtimeGoogleEnv.clientId && runtimeGoogleEnv.clientSecret && runtimeGoogleEnv.redirectBaseUrl,
   );
   const googleConfigSource = googleConfig.source ?? "unconfigured";
-  const googleSecretDiagnostics = {
-    masked: runtimeGoogleEnv.clientSecret.includes("*"),
-    quoted: /^["'`].*["'`]$/.test(String(process.env.GOOGLE_CLIENT_SECRET ?? "").trim()),
-    prefixOk: runtimeGoogleEnv.clientSecret.startsWith("GOCSPX-"),
-    lengthOk: runtimeGoogleEnv.clientSecret.length >= 30,
-    latestGcpSecretMatch: runtimeGoogleEnv.clientSecret.endsWith("imFb"),
-    staleDatabaseSecretMatch: runtimeGoogleEnv.clientSecret.endsWith("kdnV"),
-    clientIdMatchesWebClient1:
-      runtimeGoogleEnv.clientId === "751551151000-fqrgt8si0pgnchqkn3pfo6nmqienv38f.apps.googleusercontent.com",
-    redirectMatchesProduction: (() => {
-      try {
-        return normalizeGoogleRedirectBase(runtimeGoogleEnv.redirectBaseUrl || "")
-          === "https://cstlogistic.co.id/api/callback/google";
-      } catch {
-        return false;
-      }
-    })(),
-  };
+
   return {
     google: Boolean(googleGisClientId()),
     googleClientId: googleGisClientId(),
@@ -1039,11 +1023,10 @@ export async function authCapabilities() {
       legacyGoogleOauth: googleStatus,
       googleConfigSource,
       googleEnvComplete,
-      googleSecretDiagnostics,
       email: SAFE_DEV_AUTH ? "test" : emailReady ? "configured" : "unconfigured",
       whatsapp: whatsappStatus.status,
     },
-    devLogin: !IS_PRODUCTION,
+    devLogin: SAFE_DEV_AUTH,
   };
 }
 

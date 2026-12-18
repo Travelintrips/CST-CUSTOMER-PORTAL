@@ -1,3 +1,4 @@
+import { createBoundedRateLimiter, isIsolatedTestAuthEnabled } from "./portal-security-contract.mjs";
 import http from "node:http";
 import { timingSafeEqual } from "node:crypto";
 import { serveStatic } from "./static-server.mjs";
@@ -772,7 +773,7 @@ async function handleReadiness(response) {
 }
 
 async function handleDevLogin(request, response) {
-  if (IS_PRODUCTION) {
+  if (!isIsolatedTestAuthEnabled()) {
     sendError(response, 404, "Development login is disabled in production.");
     return;
   }
@@ -2684,6 +2685,9 @@ async function handleCompanyPickupAddress(request, response, user) {
   });
 }
 
+const publicTrackingByOrder = createBoundedRateLimiter({ max: 15, windowMs: 15 * 60 * 1000 });
+const publicTrackingByPeer = createBoundedRateLimiter({ max: 1000, windowMs: 15 * 60 * 1000 });
+
 async function handleLogisticCustomerRoutes(request, response, url, user, body = {}) {
   const orderNumberMatch = url.pathname.match(/^\/api\/logistic\/orders\/([^/]+)(?:\/(payment-proof|create-paylabs-link|quote-response))?$/);
   const trackMatch = url.pathname.match(/^\/api\/logistic\/orders\/track\/([^/]+)$/);
@@ -2935,6 +2939,25 @@ async function handleLogisticCustomerRoutes(request, response, url, user, body =
     const orderNumber = decodeURIComponent(trackMatch[1]);
     const providedPhone = String(url.searchParams.get("phone") ?? "").replace(/\D/g, "");
     const sessionRow = user ? await getOwnedLogisticOrder(user, orderNumber) : null;
+    if (!sessionRow) {
+      if (!providedPhone) {
+        sendJson(response, 403, {
+          message: "Verifikasi empat digit terakhir nomor telepon diperlukan.",
+          requiresPhoneVerification: true,
+        });
+        return true;
+      }
+      if (!/^\d{4}$/.test(providedPhone)) {
+        sendError(response, 400, "Masukkan empat digit terakhir nomor telepon.");
+        return true;
+      }
+      // Do not rely solely on caller-provided forwarded IP headers for a public verifier.
+      if (!publicTrackingByPeer(request.socket.remoteAddress ?? "unknown") ||
+          !publicTrackingByOrder(orderNumber)) {
+        sendError(response, 429, "Terlalu banyak percobaan pelacakan. Coba lagi nanti.");
+        return true;
+      }
+    }
     const result = sessionRow
       ? { rows: [sessionRow] }
       : await query(
@@ -4436,7 +4459,7 @@ async function route(request, response) {
       : isPublicTracking || isPublicFreight
         ? null
         : await requireUser(request, response);
-    if (!isPublicTracking && !isPublicFreight && !user) return;
+    if (response.writableEnded || (!isPublicTracking && !isPublicFreight && !user)) return;
 
     const isOceanVendorFormPost =
       request.method === "POST"
@@ -4466,7 +4489,7 @@ async function route(request, response) {
     const user = isPublicTrack
       ? (getSession(request) ? await requireUser(request, response) : null)
       : await requireUser(request, response);
-    if (!isPublicTrack && !user) return;
+    if (response.writableEnded || (!isPublicTrack && !user)) return;
     const body = ["POST", "PUT", "PATCH"].includes(request.method ?? "")
       ? await readJson(request)
       : {};

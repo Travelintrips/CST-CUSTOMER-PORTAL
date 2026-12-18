@@ -466,24 +466,31 @@ async function publicFreightApproval({ service, token, action, body = {} }) {
   if (!["quoted", "approved", "quote_declined"].includes(String(row.status ?? ""))) {
     fail(409, "Penawaran belum tersedia untuk diproses.");
   }
-  if (row.status === "approved") return { ok: true, message: "Penawaran sudah disetujui sebelumnya." };
-  if (row.status === "quote_declined") return { ok: true, message: "Penawaran sudah ditolak sebelumnya." };
+  if (row.status === "approved") {
+    if (action !== "approve") fail(409, "Penawaran sudah disetujui.");
+    return { ok: true, message: "Penawaran sudah disetujui sebelumnya." };
+  }
+  if (row.status === "quote_declined") {
+    if (action !== "decline") fail(409, "Penawaran sudah ditolak.");
+    return { ok: true, message: "Penawaran sudah ditolak sebelumnya." };
+  }
 
   if (action === "approve") {
     const table = service === "air" ? "air_freight_orders" : "ocean_freight_orders";
-    await query(
+    const changed = await query(
       `update public.${table}
           set status='approved', tracking_status='approved', updated_at=now()
         where id=$1 and status='quoted'`,
       [row.id],
     );
+    if (changed.rowCount !== 1) fail(409, "Status penawaran sudah berubah. Muat ulang halaman.");
     return { ok: true, message: "Penawaran berhasil disetujui." };
   }
 
   if (action === "decline") {
     const reason = text(body.reason);
     const table = service === "air" ? "air_freight_orders" : "ocean_freight_orders";
-    await query(
+    const changed = await query(
       `update public.${table}
           set status='quote_declined',
               tracking_status='quote_declined',
@@ -492,6 +499,7 @@ async function publicFreightApproval({ service, token, action, body = {} }) {
         where id=$1 and status='quoted'`,
       [row.id, reason ? `Customer decline: ${reason}` : "Customer declined quotation."],
     );
+    if (changed.rowCount !== 1) fail(409, "Status penawaran sudah berubah. Muat ulang halaman.");
     return { ok: true, message: "Penawaran berhasil ditolak." };
   }
   fail(405, "Action tidak didukung.");
@@ -517,6 +525,7 @@ async function publicOceanVendorForm({ token, form = null }) {
     };
   }
 
+  if (row.status !== "waiting_rate") fail(409, "Permintaan rate sudah ditutup.");
   const amount = positive(form.get("ocean_freight_amount"), "Ocean Freight Amount");
   const currency = text(form.get("currency"), "IDR").toUpperCase();
   const exchangeRate = currency === "IDR" ? 1 : positive(form.get("exchange_rate"), "Exchange Rate");
@@ -561,7 +570,7 @@ async function publicOceanVendorForm({ token, form = null }) {
     submitted_at: new Date().toISOString(),
   };
 
-  await query(
+  const changed = await query(
     `update public.ocean_freight_orders
         set pricing_breakdown=coalesce(pricing_breakdown,'{}'::jsonb) || jsonb_build_object('vendor_submission',$2::jsonb),
             carrier=coalesce($3,carrier),
@@ -572,7 +581,7 @@ async function publicOceanVendorForm({ token, form = null }) {
             status='rate_received',
             tracking_status='rate_received',
             updated_at=now()
-      where id=$1`,
+      where id=$1 and status='waiting_rate'`,
     [
       row.id,
       JSON.stringify(submission),
@@ -584,6 +593,7 @@ async function publicOceanVendorForm({ token, form = null }) {
     ],
   );
 
+  if (changed.rowCount !== 1) fail(409, "Permintaan rate sudah ditutup.");
   return { ok: true, message: "Rate berhasil disubmit.", total_idr: totalIdr };
 }
 

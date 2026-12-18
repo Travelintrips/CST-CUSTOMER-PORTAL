@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { monetaryAmountMatches, paymentCredentialsMatch } from "./portal-security-contract.mjs";
 import { pool, query } from "./db.mjs";
 import {
   buildPaylabsSignaturePayload,
@@ -398,6 +399,7 @@ export async function createMarketplacePaylabsLink({ po, request, requestedMetho
         JSON.stringify({
           source: "marketplace",
           sandboxMode: credentials.sandboxMode,
+          paylabsMerchantId: credentials.merchantId,
           methodRequested: method.code,
           installmentAmount: paymentAmount,
           remainingBefore: totals.remainingAmount,
@@ -703,7 +705,7 @@ export async function createTruckingPaylabsLink({
         method.code,
         merchantTradeNo,
         new Date(Date.now() + PAYMENT_TTL_MS),
-        JSON.stringify({ source: "trucking", sandboxMode: credentials.sandboxMode, installmentAmount: paymentAmount }),
+        JSON.stringify({ source: "trucking", sandboxMode: credentials.sandboxMode, paylabsMerchantId: credentials.merchantId, installmentAmount: paymentAmount }),
       ],
     )).rows[0];
 
@@ -934,7 +936,7 @@ export async function createLogisticPaylabsLink({
         method.code,
         merchantTradeNo,
         new Date(Date.now() + PAYMENT_TTL_MS),
-        JSON.stringify({ source: "logistic_order", sandboxMode: credentials.sandboxMode }),
+        JSON.stringify({ source: "logistic_order", sandboxMode: credentials.sandboxMode, paylabsMerchantId: credentials.merchantId }),
       ],
     )).rows[0];
 
@@ -1240,10 +1242,7 @@ function webhookMethod(body) {
 }
 
 function webhookAmount(body) {
-  const raw = body?.amount ?? body?.totalAmount ?? body?.paidAmount;
-  if (raw == null || raw === "") return null;
-  const amount = Number(raw);
-  return Number.isFinite(amount) ? amount : null;
+  return body?.amount ?? body?.totalAmount ?? body?.paidAmount ?? null;
 }
 
 export async function handlePaylabsWebhook({ request, response, body, rawBodyText, sendJson }) {
@@ -1264,7 +1263,7 @@ export async function handlePaylabsWebhook({ request, response, body, rawBodyTex
     rawBodyText,
     JSON.stringify(body ?? {}),
   ];
-  const verified = credentials.some((item) => {
+  const verified = credentials.filter((item) => {
     if (partnerId && item.merchantId !== partnerId) return false;
     return payloadCandidates.some((payloadText) => rsaVerify(
       buildPaylabsSignaturePayload(
@@ -1277,7 +1276,7 @@ export async function handlePaylabsWebhook({ request, response, body, rawBodyTex
       item.publicKey,
     ));
   });
-  if (!verified) {
+  if (!verified.length) {
     sendJson(response, 401, { errCode: "401", errMsg: "Invalid signature" });
     return true;
   }
@@ -1306,12 +1305,23 @@ export async function handlePaylabsWebhook({ request, response, body, rawBodyTex
       return true;
     }
 
+    if (!paymentCredentialsMatch(payment, verified, text(body?.merchantId))) {
+      await client.query("rollback");
+      sendJson(response, 422, { errCode: "422", errMsg: "Payment merchant or environment mismatch" });
+      return true;
+    }
     // Provider callbacks can be retried/out-of-order. Never downgrade a paid
     // transaction, and do not turn an existing terminal status back to pending
     // merely because a later callback carries an unknown/non-terminal status.
     const targetStatus = resolvePaylabsWebhookStatus(payment.status, webhookStatus(body));
     const paidAmount = webhookAmount(body);
-    if (targetStatus === "paid" && paidAmount != null && paidAmount !== Number(payment.amount)) {
+    if (payment.status === "paid") {
+      // Terminal replay must not rewrite provider IDs, metadata or ledger state.
+      await client.query("commit");
+      sendJson(response, 200, { errCode: "0", errMsg: "OK" });
+      return true;
+    }
+    if (targetStatus === "paid" && !monetaryAmountMatches(paidAmount, payment.amount)) {
       await client.query("rollback");
       sendJson(response, 422, { errCode: "422", errMsg: "Payment amount mismatch" });
       return true;
@@ -1326,7 +1336,7 @@ export async function handlePaylabsWebhook({ request, response, body, rawBodyTex
               payment_method=coalesce($2,payment_method),
               provider_order_id=coalesce($3,provider_order_id),
               paid_at=$4,
-              raw=coalesce(raw,'{}'::jsonb) || $5::jsonb,
+              raw=coalesce(raw,'{}'::jsonb) || jsonb_build_object('lastWebhook',$5::jsonb),
               updated_at=now()
         where id=$6
         returning *`,
