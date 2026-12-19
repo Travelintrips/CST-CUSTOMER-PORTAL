@@ -1306,14 +1306,14 @@ export async function handleEmailOtpRequest(request, response) {
     const challengeId = inserted.rows[0]?.id;
 
     if (!SAFE_DEV_AUTH && !(await emailConfigured())) {
-      await query("delete from public.portal_email_otp_codes where id = $1", [challengeId]).catch(() => {});
+      await query("update public.portal_email_otp_codes set expires_at = now() where id = $1 and verified = false", [challengeId]).catch(() => {});
       throw errorWithStatus(503, "Layanan email belum dikonfigurasi. Hubungi admin.");
     }
 
     try {
       await sendEmailOtp(email, code);
     } catch {
-      await query("delete from public.portal_email_otp_codes where id = $1", [challengeId]).catch(() => {});
+      await query("update public.portal_email_otp_codes set expires_at = now() where id = $1 and verified = false", [challengeId]).catch(() => {});
       throw errorWithStatus(503, "Gagal mengirim email OTP. Periksa alamat email lalu coba lagi.");
     }
 
@@ -1431,13 +1431,13 @@ export async function handleWaOtpRequest(request, response) {
   );
   const challengeId = inserted.rows[0]?.id;
   if (!SAFE_DEV_AUTH && !fonnteConfigured()) {
-    await query("delete from public.wa_otp_codes where id = $1", [challengeId]);
+    await query("update public.wa_otp_codes set expires_at = now() where id = $1 and verified = false", [challengeId]);
     throw errorWithStatus(503, "Layanan WhatsApp belum dikonfigurasi. Hubungi admin.");
   }
   try {
     await sendWhatsAppOtp(phone, code);
   } catch {
-    await query("delete from public.wa_otp_codes where id = $1", [challengeId]);
+    await query("update public.wa_otp_codes set expires_at = now() where id = $1 and verified = false", [challengeId]);
     throw errorWithStatus(503, "Gagal mengirim OTP via WhatsApp. Coba lagi.");
   }
   json(response, 200, {
