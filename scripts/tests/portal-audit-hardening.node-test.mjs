@@ -232,7 +232,7 @@ test("OTP lookup and consume guard prohibit fallback to earlier challenges", () 
 
 import { EventEmitter } from "node:events";
 import { crc32, deflateSync } from "node:zlib";
-import { validDocumentName, validDocumentEnvelope, validateAndScanDocument } from "../../server/document-upload-security.mjs";
+import { validDocumentName, validDocumentEnvelope, validateAndScanDocument, validObjectPath, validCustomerDocumentPath, validMediaEnvelope, validateAndScanMedia } from "../../server/document-upload-security.mjs";
 
 function pngChunk(type, data) {
   const body = Buffer.concat([Buffer.from(type), data]);
@@ -322,4 +322,61 @@ test("private document upload and OCR use a shared mandatory scan gate", () => {
     assert.ok(section.includes("await validatedDocumentBytes(file, mimeType, size)"), name);
   }
   assert.ok(storage.includes("return validateAndScanDocument(file, mimeType, size);"));
+});
+
+test("document object keys reject ambiguous segments and enforce company membership", () => {
+  const own = "customers/42/company-7/documents/order-documents/fixture.pdf";
+  const shared = "customers/43/company-7/documents/order-documents/fixture.pdf";
+  const other = "customers/42/company-8/documents/order-documents/fixture.pdf";
+  const self = { customerId: 42, companyIds: [7] };
+  assert.equal(validObjectPath(own, "customers/42/"), true);
+  assert.equal(validObjectPath(shared, "customers/42/"), false);
+  for (const path of ["customers/42/../43/x.pdf", "customers/42/%2e%2e/x.pdf", "customers/42//x.pdf",
+    "customers/42/x.pdf\n", "customers/42/x\\file.pdf", "customers/42/", "/customers/42/x.pdf"]) {
+    assert.equal(validObjectPath(path, "customers/"), false, path);
+  }
+  assert.equal(validCustomerDocumentPath(own, self), true);
+  assert.equal(validCustomerDocumentPath(shared, self), false);
+  assert.equal(validCustomerDocumentPath(shared, { ...self, allowCompanyShared: true }), true);
+  assert.equal(validCustomerDocumentPath(other, { ...self, allowCompanyShared: true }), false);
+  assert.equal(validCustomerDocumentPath(own, { ...self, companyIds: [] }), false);
+  assert.equal(validCustomerDocumentPath("customers/42/unassigned/documents/ktp/a.png", self), true);
+  assert.equal(validCustomerDocumentPath("customers/43/unassigned/documents/ktp/a.png", { ...self, allowCompanyShared: true }), false);
+});
+
+test("vendor media envelope validates format boundaries and declared MIME", () => {
+  const webp = Buffer.from([82,73,70,70,14,0,0,0,87,69,66,80,86,80,56,76,2,0,0,0,47,0]);
+  assert.equal(validMediaEnvelope(webp, "image/webp"), true);
+  assert.equal(validMediaEnvelope(webp.subarray(0, -1), "image/webp"), false);
+  assert.equal(validMediaEnvelope(webp, "image/png"), false);
+  function box(type, data) {
+    const header = Buffer.alloc(8); header.writeUInt32BE(8 + data.length);
+    header.write(type, 4); return Buffer.concat([header, data]);
+  }
+  const video = Buffer.concat([box("ftyp", Buffer.from("isom0000")), box("moov", Buffer.from("fixture")), box("mdat", Buffer.from("fixture"))]);
+  assert.equal(validMediaEnvelope(video, "video/mp4"), true);
+  assert.equal(validMediaEnvelope(video, "video/quicktime"), false);
+  assert.equal(validMediaEnvelope(video.subarray(0, -1), "video/mp4"), false);
+  assert.equal(validMediaEnvelope(video, "video/mp4", 8), false);
+  assert.equal(validDocumentName("fixture.mov", "video/quicktime"), true);
+  assert.equal(validDocumentName("fixture.html", "constructor"), false);
+});
+
+test("media scan fails closed for unavailable scanners and rejects incorrect sizes before scanning", async () => {
+  const file = new File([pngFixture], "fixture.png", { type: "image/png" });
+  await assert.rejects(validateAndScanMedia(file, file.type, file.size, 5 * 1024 * 1024, { socketPath: "" }), { code: "DOCUMENT_SCAN_UNAVAILABLE" });
+  await assert.rejects(validateAndScanMedia(file, file.type, file.size + 1), { code: "MEDIA_INVALID_STRUCTURE" });
+  await assert.rejects(validateAndScanMedia(file, file.type, file.size, 1), { code: "MEDIA_INVALID_SIZE" });
+});
+
+test("vendor media publication and customer document list invoke their security gates", () => {
+  const storage = readFileSync(new URL("../../server/storage.mjs", import.meta.url), "utf8");
+  for (const name of ["uploadPublicAsset", "uploadVendorInvitationAsset", "uploadVendorCatalogImage", "uploadVendorCatalogAsset", "promoteVendorInvitationAsset"]) {
+    const section = storage.split("export async function " + name + "(")[1].split("export async function ")[0];
+    assert.ok(section.includes("await validateAndScanMedia("), name);
+  }
+  const index = readFileSync(new URL("../../server/index.mjs", import.meta.url), "utf8");
+  const list = index.split('pathname === "/api/portal/me/documents"')[1].split("const customerInvoicePaymentMatch")[0];
+  assert.ok(list.includes("validCustomerDocumentPath(path, { customerId: Number(user.id), companyIds, allowCompanyShared: true })"));
+  assert.ok(list.indexOf("validCustomerDocumentPath(path") < list.indexOf("signedDocumentUrl(path)"));
 });
