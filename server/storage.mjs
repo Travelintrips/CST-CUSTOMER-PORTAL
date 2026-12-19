@@ -1,4 +1,4 @@
-import { matchesDocumentSignature } from "./portal-security-contract.mjs";
+import { validateAndScanDocument } from "./document-upload-security.mjs";
 import crypto from "node:crypto";
 import { createClient } from "@supabase/supabase-js";
 import WebSocket from "ws";
@@ -195,13 +195,7 @@ export function validateDocumentFile(file, { ocr = false } = {}) {
 }
 
 async function validatedDocumentBytes(file, mimeType, size) {
-  const buffer = Buffer.from(await file.arrayBuffer());
-  if (buffer.length !== size || !matchesDocumentSignature(buffer, mimeType)) {
-    const error = new Error("Isi file dokumen tidak sesuai format yang diklaim.");
-    error.statusCode = 415;
-    throw error;
-  }
-  return buffer;
+  return validateAndScanDocument(file, mimeType, size);
 }
 
 export function documentType(value) {
