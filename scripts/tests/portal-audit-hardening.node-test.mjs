@@ -1,6 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { connect, createServer } from "node:tls";
 import { isIsolatedTestAuthEnabled, databaseConnectionConfig, monetaryAmountMatches,
   paymentCredentialsMatch, matchesDocumentSignature, createBoundedRateLimiter } from "../../server/portal-security-contract.mjs";
 import { createSession, verifySession, parseCookies } from "../../server/session.mjs";
@@ -111,5 +116,69 @@ test("pending Paylabs links cannot be reused across merchant or environment", ()
     const commit = site.indexOf('await client.query("commit")');
     assert.ok(guard >= 0 && guard < commit);
     assert.ok(site.slice(guard, commit).includes("fail(409,"));
+  }
+});
+
+test("database TLS configuration verifies a real loopback TLS handshake", { timeout: 30000 }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "portal-tls-fixture-"));
+  const sockets = new Set();
+  let server;
+  try {
+    const keyPath = join(dir, "key.pem");
+    const certPath = join(dir, "cert.pem");
+    // Generate disposable test credentials, never persist or use operational credentials.
+    execFileSync("openssl", [
+      "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+      "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost",
+      "-keyout", keyPath, "-out", certPath,
+    ], { stdio: "ignore", timeout: 15000 });
+    const ca = readFileSync(certPath, "utf8");
+    server = createServer({ key: readFileSync(keyPath), cert: ca }, (socket) => socket.end());
+    server.on("connection", (socket) => {
+      sockets.add(socket);
+      socket.once("close", () => sockets.delete(socket));
+    });
+    server.on("tlsClientError", () => {}); // Expected during negative cases.
+    await new Promise((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", resolve);
+    });
+    const dsn = "postgresql://fixture:fixture@localhost:" + server.address().port +
+      "/fixture?sslmode=disable&ssl=false&sslrootcert=untrusted";
+    function handshake(config, servername = "localhost") {
+      return new Promise((resolve, reject) => {
+        const socket = connect({
+          ...config.ssl, host: "127.0.0.1", port: server.address().port, servername,
+        });
+        socket.setTimeout(5000, () => socket.destroy(new Error("TLS fixture timeout")));
+        socket.once("error", reject);
+        socket.once("secureConnect", () => {
+          const authorized = socket.authorized;
+          socket.destroy();
+          resolve(authorized);
+        });
+      });
+    }
+    const trusted = databaseConnectionConfig(dsn, { PORTAL_DATABASE_CA_PEM: ca.replace(/\n/g, "\\n") });
+    await t.test("trusted certificate and matching hostname accepted", async () => {
+      assert.equal(await handshake(trusted), true);
+    });
+    await t.test("untrusted certificate rejected even with insecure DSN flags", async () => {
+      const untrusted = databaseConnectionConfig(dsn, {});
+      assert.equal(untrusted.ssl.rejectUnauthorized, true);
+      assert.equal(new URL(untrusted.connectionString).searchParams.has("sslmode"), false);
+      assert.equal(new URL(untrusted.connectionString).searchParams.has("ssl"), false);
+      assert.equal(new URL(untrusted.connectionString).searchParams.has("sslrootcert"), false);
+      await assert.rejects(handshake(untrusted), { code: "DEPTH_ZERO_SELF_SIGNED_CERT" });
+    });
+    await t.test("trusted certificate with incorrect hostname rejected", async () => {
+      await assert.rejects(handshake(trusted, "wrong.example.invalid"), {
+        code: "ERR_TLS_CERT_ALTNAME_INVALID",
+      });
+    });
+  } finally {
+    for (const socket of sockets) socket.destroy();
+    if (server?.listening) await new Promise((resolve) => server.close(resolve));
+    rmSync(dir, { recursive: true, force: true });
   }
 });
