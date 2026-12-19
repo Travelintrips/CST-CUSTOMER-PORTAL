@@ -365,6 +365,11 @@ export async function createMarketplacePaylabsLink({ po, request, requestedMetho
     )).rows[0];
 
     if (existing?.payment_url && isTrustedPaylabsPaymentUrl(existing.payment_url)) {
+      // Never reuse a pending payment link under a different credential environment.
+      // Keep the existing transaction intact for reconciliation; do not create a duplicate charge.
+      if (!paymentCredentialsMatch(existing, [credentials], null)) {
+        fail(409, "Tautan pembayaran sebelumnya memerlukan rekonsiliasi. Hubungi admin sebelum mencoba lagi.");
+      }
       await client.query("commit");
       return { reused: true, payment: serializePayment(existing), sandboxMode: credentials.sandboxMode };
     }
@@ -684,6 +689,11 @@ export async function createTruckingPaylabsLink({
       [booking.id],
     )).rows[0];
     if (existing?.payment_url && isTrustedPaylabsPaymentUrl(existing.payment_url)) {
+      // Never reuse a pending payment link under a different credential environment.
+      // Keep the existing transaction intact for reconciliation; do not create a duplicate charge.
+      if (!paymentCredentialsMatch(existing, [credentials], null)) {
+        fail(409, "Tautan pembayaran sebelumnya memerlukan rekonsiliasi. Hubungi admin sebelum mencoba lagi.");
+      }
       await client.query("commit");
       return { reused: true, payment: serializePayment(existing), sandboxMode: credentials.sandboxMode };
     }
@@ -915,6 +925,11 @@ export async function createLogisticPaylabsLink({
     )).rows[0];
 
     if (existing?.payment_url && isTrustedPaylabsPaymentUrl(existing.payment_url)) {
+      // Never reuse a pending payment link under a different credential environment.
+      // Keep the existing transaction intact for reconciliation; do not create a duplicate charge.
+      if (!paymentCredentialsMatch(existing, [credentials], null)) {
+        fail(409, "Tautan pembayaran sebelumnya memerlukan rekonsiliasi. Hubungi admin sebelum mencoba lagi.");
+      }
       await client.query("commit");
       return { reused: true, payment: serializePayment(existing), sandboxMode: credentials.sandboxMode };
     }
