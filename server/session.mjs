@@ -107,8 +107,15 @@ export function verifySession(token) {
     const headerData = decodeJson(header);
     const data = decodeJson(payload);
     if (headerData.alg !== "HS256" || data.iss !== "cst-portal") return null;
-    if (!Number.isInteger(Number(data.customerId)) || !data.email || !data.role) return null;
-    if (!data.exp || data.exp <= Math.floor(Date.now() / 1000)) return null;
+    const now = Math.floor(Date.now() / 1000);
+    if (!Number.isSafeInteger(data.customerId) || data.customerId <= 0 ||
+        data.sub !== String(data.customerId) ||
+        typeof data.email !== "string" || !data.email.trim() ||
+        typeof data.role !== "string" || !data.role.trim()) return null;
+    if (!Number.isSafeInteger(data.av) || data.av < 0) return null;
+    if (!Number.isSafeInteger(data.iat) || !Number.isSafeInteger(data.exp) ||
+        data.iat > now || data.exp <= now || data.exp <= data.iat ||
+        data.exp - data.iat > SESSION_TTL_SECONDS) return null;
     return {
       id: Number(data.customerId),
       email: data.email,
