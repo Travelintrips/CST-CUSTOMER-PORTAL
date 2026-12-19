@@ -88,3 +88,34 @@ jobs:
             exit 1
           fi
           cat /tmp/customer-portal-runtime.log
+
+  distributed-rate-limit-postgres:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: cp006_fixture
+          POSTGRES_USER: cp006_fixture
+          POSTGRES_PASSWORD: cp006-fixture-password
+        ports:
+          - 55432:5432
+        options: >-
+          --health-cmd "pg_isready -U cp006_fixture -d cp006_fixture"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          run_install: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: node --test scripts/tests/distributed-rate-limit.postgres-test.mjs
+        env:
+          CP006_ISOLATED_DB: "1"

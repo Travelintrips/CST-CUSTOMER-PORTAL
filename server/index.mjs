@@ -1,4 +1,5 @@
-import { createBoundedRateLimiter, isIsolatedTestAuthEnabled } from "./portal-security-contract.mjs";
+import { isIsolatedTestAuthEnabled } from "./portal-security-contract.mjs";
+import { createDistributedRateLimiter, trustedRateLimitPeer } from "./distributed-rate-limit.mjs";
 import http from "node:http";
 import { timingSafeEqual } from "node:crypto";
 import { serveStatic } from "./static-server.mjs";
@@ -2102,28 +2103,13 @@ async function handleCustomerServiceRoutes(request, response, url, user, body = 
   return false;
 }
 
-const publicQuoteAttempts = new Map();
-function allowPublicQuote(request) {
-  const now = Date.now();
-  const key = String(request.socket?.remoteAddress ?? "unknown");
-  const windowMs = 15 * 60 * 1000;
-  const recent = (publicQuoteAttempts.get(key) ?? []).filter((at) => now - at < windowMs);
-  if (recent.length >= 20) {
-    publicQuoteAttempts.set(key, recent);
-    return false;
-  }
-  recent.push(now);
-  publicQuoteAttempts.set(key, recent);
-  if (publicQuoteAttempts.size > 5000) {
-    for (const [candidate, attempts] of publicQuoteAttempts) {
-      if (!attempts.some((at) => now - at < windowMs)) publicQuoteAttempts.delete(candidate);
-    }
-  }
-  return true;
+const consumePortalRateLimit = createDistributedRateLimiter({ query });
+async function allowPublicQuote(request) {
+  return consumePortalRateLimit(`public-quote:ip:${trustedRateLimitPeer(request)}`, 20, 15 * 60 * 1000);
 }
 
 async function handlePublicCalculatorQuote(request, response, body = {}) {
-  if (!allowPublicQuote(request)) {
+  if (!await allowPublicQuote(request)) {
     sendError(response, 429, "Terlalu banyak permintaan quotation. Silakan coba lagi beberapa saat.");
     return;
   }
@@ -2686,8 +2672,8 @@ async function handleCompanyPickupAddress(request, response, user) {
   });
 }
 
-const publicTrackingByOrder = createBoundedRateLimiter({ max: 15, windowMs: 15 * 60 * 1000 });
-const publicTrackingByPeer = createBoundedRateLimiter({ max: 1000, windowMs: 15 * 60 * 1000 });
+const publicTrackingByOrder = (orderNumber) => consumePortalRateLimit(`public-tracking:order:${orderNumber}`, 15, 15 * 60 * 1000);
+const publicTrackingByPeer = (peer) => consumePortalRateLimit(`public-tracking:ip:${peer}`, 1000, 15 * 60 * 1000);
 
 async function handleLogisticCustomerRoutes(request, response, url, user, body = {}) {
   const orderNumberMatch = url.pathname.match(/^\/api\/logistic\/orders\/([^/]+)(?:\/(payment-proof|create-paylabs-link|quote-response))?$/);
@@ -2953,8 +2939,8 @@ async function handleLogisticCustomerRoutes(request, response, url, user, body =
         return true;
       }
       // Do not rely solely on caller-provided forwarded IP headers for a public verifier.
-      if (!publicTrackingByPeer(request.socket.remoteAddress ?? "unknown") ||
-          !publicTrackingByOrder(orderNumber)) {
+      if (!await publicTrackingByPeer(trustedRateLimitPeer(request)) ||
+          !await publicTrackingByOrder(orderNumber)) {
         sendError(response, 429, "Terlalu banyak percobaan pelacakan. Coba lagi nanti.");
         return true;
       }

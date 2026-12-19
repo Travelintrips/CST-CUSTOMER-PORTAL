@@ -88,7 +88,7 @@ test("source connects durable guards before mutation and keeps vendor-rate statu
   assert.ok(db.includes("databaseConnectionConfig(connectionString)"));
   const index=source("index.mjs");
   assert.ok(index.includes("if (!isIsolatedTestAuthEnabled())"));
-  assert.ok(index.includes("if (!publicTrackingByPeer"));
+  assert.ok(index.includes("if (!await publicTrackingByPeer"));
 });
 
 test("DEV database bootstrap cannot alias generic database credentials", () => {
@@ -379,4 +379,52 @@ test("vendor media publication and customer document list invoke their security 
   const list = index.split('pathname === "/api/portal/me/documents"')[1].split("const customerInvoicePaymentMatch")[0];
   assert.ok(list.includes("validCustomerDocumentPath(path, { customerId: Number(user.id), companyIds, allowCompanyShared: true })"));
   assert.ok(list.indexOf("validCustomerDocumentPath(path") < list.indexOf("signedDocumentUrl(path)"));
+});
+
+import { createDistributedRateLimiter, trustedRateLimitPeer, normalizeRateLimitIp, CONSUME_RATE_LIMIT_SQL } from "../../server/distributed-rate-limit.mjs";
+
+test("distributed limiter shares one bounded bucket across instances and fails closed", async () => {
+  const secret = "synthetic-fixture-rate-limit-key-only-32";
+  const counts = new Map();
+  const query = async (sql, [scope, slot, max, windowMs]) => {
+    assert.equal(sql, CONSUME_RATE_LIMIT_SQL);
+    assert.equal(scope, "password-login:email");
+    assert.ok(Number.isInteger(slot) && slot >= 0 && slot < 65536);
+    assert.equal(windowMs, 900000);
+    const count = counts.get(slot) || 0;
+    if (count >= max) return { rowCount: 0, rows: [] };
+    counts.set(slot, count + 1);
+    return { rowCount: 1, rows: [{ attempts: count + 1 }] };
+  };
+  const a = createDistributedRateLimiter({ query, secret });
+  const b = createDistributedRateLimiter({ query, secret });
+  for (let i = 0; i < 10; i++) assert.equal(await (i % 2 ? a : b)("password-login:email:fixture@example.invalid", 10, 900000), true);
+  assert.equal(await b("password-login:email:fixture@example.invalid", 10, 900000), false);
+  assert.equal(counts.size, 1);
+  await assert.rejects(a("password-login:email:fixture@example.invalid", 100, 900000), { statusCode: 503 });
+  await assert.rejects(createDistributedRateLimiter({ query, secret: "" })("password-login:email:fixture@example.invalid", 10, 900000), { statusCode: 503 });
+  await assert.rejects(createDistributedRateLimiter({ query: async () => { throw Error("fixture failure"); }, secret })("password-login:email:fixture@example.invalid", 10, 900000), { statusCode: 503 });
+  await assert.rejects(createDistributedRateLimiter({ query: async () => ({ rowCount: 1, rows: [] }), secret })("password-login:email:fixture@example.invalid", 10, 900000), { statusCode: 503 });
+});
+
+test("distributed limiter rejects spoofed forwarding headers and normalizes peers", () => {
+  assert.equal(normalizeRateLimitIp("::ffff:192.0.2.1"), "192.0.2.1");
+  assert.equal(normalizeRateLimitIp("2001:0db8:0:0:0:0:0:1"), "2001:db8::1");
+  const request = { socket: { remoteAddress: "192.0.2.1" }, headers: { "x-forwarded-for": "198.51.100.2, 203.0.113.7" } };
+  assert.equal(trustedRateLimitPeer(request, ""), "192.0.2.1");
+  assert.equal(trustedRateLimitPeer(request, "192.0.2.1"), "203.0.113.7");
+  assert.equal(trustedRateLimitPeer(request, "192.0.2.1,203.0.113.7"), "198.51.100.2");
+  request.headers["x-forwarded-for"] = "invalid, 203.0.113.7";
+  assert.equal(trustedRateLimitPeer(request, "192.0.2.1"), "192.0.2.1");
+});
+
+test("distributed limiter protects all existing auth and public call sites", () => {
+  const auth = readFileSync(new URL("../../server/auth-providers.mjs", import.meta.url), "utf8");
+  const index = readFileSync(new URL("../../server/index.mjs", import.meta.url), "utf8");
+  assert.equal((auth.match(/await enforceRateLimit\(/g) || []).length, 19);
+  assert.ok(!auth.includes("rateBuckets"));
+  assert.ok(!index.includes("publicQuoteAttempts"));
+  assert.ok(index.includes("if (!await allowPublicQuote(request))"));
+  assert.ok(index.includes("!await publicTrackingByPeer(trustedRateLimitPeer(request))"));
+  assert.ok(index.includes("!await publicTrackingByOrder(orderNumber)"));
 });

@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import bcrypt from "bcryptjs";
 import nodemailer from "nodemailer";
 import { pool, query } from "./db.mjs";
+import { createDistributedRateLimiter, trustedRateLimitPeer } from "./distributed-rate-limit.mjs";
 import { createSession, sessionCookies } from "./session.mjs";
 import { isIsolatedTestAuthEnabled } from "./portal-security-contract.mjs";
 import { resolveCustomerPortalFonnteToken } from "./fonnte-config.mjs";
@@ -15,7 +16,7 @@ const SAFE_DEV_AUTH = isIsolatedTestAuthEnabled();
 const OTP_TTL_MS = 10 * 60 * 1000;
 const WA_OTP_TTL_MS = 5 * 60 * 1000;
 const OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
-const rateBuckets = new Map();
+const consumeRateLimit = createDistributedRateLimiter({ query });
 
 const CUSTOMER_RETURN_PREFIXES = [
   "/login", "/register", "/dashboard", "/vendor-dashboard", "/orders", "/admin",
@@ -83,42 +84,13 @@ async function readJson(request) {
 }
 
 function requestIp(request) {
-  const forwarded = request.headers["x-forwarded-for"];
-  return String(Array.isArray(forwarded) ? forwarded[0] : forwarded ?? request.socket.remoteAddress ?? "unknown")
-    .split(",")[0]
-    .trim()
-    .slice(0, 128);
+  return trustedRateLimitPeer(request);
 }
 
-let rateLimitOperations = 0;
-
-function pruneExpiredRateBuckets(now) {
-  for (const [bucketKey, bucket] of rateBuckets) {
-    if (bucket.resetAt <= now) rateBuckets.delete(bucketKey);
-  }
-  while (rateBuckets.size > 10000) {
-    const oldestKey = rateBuckets.keys().next().value;
-    if (oldestKey == null) break;
-    rateBuckets.delete(oldestKey);
-  }
-}
-
-function enforceRateLimit(key, max, windowMs) {
-  const now = Date.now();
-  rateLimitOperations += 1;
-  if (rateBuckets.size > 10000 || rateLimitOperations % 250 === 0) {
-    pruneExpiredRateBuckets(now);
-  }
-  const current = rateBuckets.get(key);
-  if (!current || current.resetAt <= now) {
-    rateBuckets.delete(key);
-    rateBuckets.set(key, { count: 1, resetAt: now + windowMs });
-    return;
-  }
-  if (current.count >= max) {
+async function enforceRateLimit(key, max, windowMs) {
+  if (!await consumeRateLimit(key, max, windowMs)) {
     throw errorWithStatus(429, "Terlalu banyak percobaan. Coba lagi nanti.");
   }
-  current.count += 1;
 }
 
 function hashToken(value) {
@@ -457,9 +429,9 @@ export async function handleSignup(request, response) {
   const email = normalizedEmail(body.email);
   const phone = normalizePhone(body.phone);
   const ip = requestIp(request);
-  enforceRateLimit(`signup:ip:${ip}`, 10, 60 * 60 * 1000);
-  if (email) enforceRateLimit(`signup:email:${email}`, 3, 60 * 60 * 1000);
-  if (phone) enforceRateLimit(`signup:phone:${phone}`, 3, 60 * 60 * 1000);
+  await enforceRateLimit(`signup:ip:${ip}`, 10, 60 * 60 * 1000);
+  if (email) await enforceRateLimit(`signup:email:${email}`, 3, 60 * 60 * 1000);
+  if (phone) await enforceRateLimit(`signup:phone:${phone}`, 3, 60 * 60 * 1000);
   const password = typeof body.password === "string" ? body.password : "";
   const role = body.role === "vendor" ? "vendor" : "customer";
   const customerType = role === "customer" && ["individual", "company"].includes(body.customerType)
@@ -1122,7 +1094,7 @@ export async function handleGoogleIdToken(request, response) {
   if (registration) validateRegistrationIntent(registration);
 
   const ip = requestIp(request);
-  enforceRateLimit(`google-id-token:ip:${ip}`, 20, 15 * 60 * 1000);
+  await enforceRateLimit(`google-id-token:ip:${ip}`, 20, 15 * 60 * 1000);
 
   const user = await withTransaction(async (dbQuery) => {
     const profile = await verifyGoogleIdToken(credential, dbQuery);
@@ -1145,8 +1117,8 @@ export async function handlePasswordLogin(request, response) {
   if (!email || !password) throw errorWithStatus(400, "Email dan password wajib diisi.");
 
   const ip = requestIp(request);
-  enforceRateLimit(`password-login:ip:${ip}`, 10, 15 * 60 * 1000);
-  enforceRateLimit(`password-login:email:${email}`, 10, 15 * 60 * 1000);
+  await enforceRateLimit(`password-login:ip:${ip}`, 10, 15 * 60 * 1000);
+  await enforceRateLimit(`password-login:email:${email}`, 10, 15 * 60 * 1000);
 
   const result = await query(
     `select id, name, email, phone, company, role, customer_type, account_status, auth_version, password_hash
@@ -1177,8 +1149,8 @@ export async function handleForgotPassword(request, response) {
   }
 
   const ip = requestIp(request);
-  enforceRateLimit(`forgot-password:ip:${ip}`, 5, 15 * 60 * 1000);
-  enforceRateLimit(`forgot-password:email:${email}`, 3, 60 * 60 * 1000);
+  await enforceRateLimit(`forgot-password:ip:${ip}`, 5, 15 * 60 * 1000);
+  await enforceRateLimit(`forgot-password:email:${email}`, 3, 60 * 60 * 1000);
 
   if (!SAFE_DEV_AUTH && !(await emailConfigured())) {
     throw errorWithStatus(503, "Layanan email belum dikonfigurasi. Hubungi admin.");
@@ -1252,8 +1224,8 @@ export async function handleResetPasswordWithToken(request, response) {
   }
 
   const ip = requestIp(request);
-  enforceRateLimit(`reset-password:ip:${ip}`, 10, 15 * 60 * 1000);
-  enforceRateLimit(`reset-password:email:${email}`, 10, 15 * 60 * 1000);
+  await enforceRateLimit(`reset-password:ip:${ip}`, 10, 15 * 60 * 1000);
+  await enforceRateLimit(`reset-password:email:${email}`, 10, 15 * 60 * 1000);
 
   const tokenHash = hashToken(rawToken);
   const passwordHash = await bcrypt.hash(password, 12);
@@ -1309,8 +1281,8 @@ export async function handleEmailOtpRequest(request, response) {
   }
 
   const ip = requestIp(request);
-  enforceRateLimit(`email-otp-request:ip:${ip}`, 5, 15 * 60 * 1000);
-  enforceRateLimit(`email-otp-request:email:${email}`, 3, 10 * 60 * 1000);
+  await enforceRateLimit(`email-otp-request:ip:${ip}`, 5, 15 * 60 * 1000);
+  await enforceRateLimit(`email-otp-request:email:${email}`, 3, 10 * 60 * 1000);
 
   try {
     const recent = await query(
@@ -1364,8 +1336,8 @@ export async function handleEmailOtpVerify(request, response) {
   const code = typeof body.code === "string" ? body.code.trim() : "";
   if (!email || !/^\d{6}$/.test(code)) throw errorWithStatus(400, "Email dan kode OTP diperlukan.");
   const ip = requestIp(request);
-  enforceRateLimit(`email-otp-verify:ip:${ip}`, 10, 15 * 60 * 1000);
-  enforceRateLimit(`email-otp-verify:email:${email}`, 10, 15 * 60 * 1000);
+  await enforceRateLimit(`email-otp-verify:ip:${ip}`, 10, 15 * 60 * 1000);
+  await enforceRateLimit(`email-otp-verify:email:${email}`, 10, 15 * 60 * 1000);
 
   const latest = await query(
     `select id, code_hash, attempts, expires_at, verified
@@ -1437,8 +1409,8 @@ export async function handleWaOtpRequest(request, response) {
   const phone = normalizePhone(body.phone);
   if (!validPhone(phone)) throw errorWithStatus(400, "Nomor HP tidak valid.");
   const ip = requestIp(request);
-  enforceRateLimit(`wa-otp-request:ip:${ip}`, 10, 15 * 60 * 1000);
-  enforceRateLimit(`wa-otp-request:phone:${phone}`, 3, 10 * 60 * 1000);
+  await enforceRateLimit(`wa-otp-request:ip:${ip}`, 10, 15 * 60 * 1000);
+  await enforceRateLimit(`wa-otp-request:phone:${phone}`, 3, 10 * 60 * 1000);
 
   const recent = await query(
     `select count(*)::int as count
@@ -1482,8 +1454,8 @@ export async function handleWaOtpVerify(request, response) {
   if (!validPhone(phone) || !/^\d{6}$/.test(code)) {
     throw errorWithStatus(400, "Nomor HP dan kode OTP diperlukan.");
   }
-  enforceRateLimit(`wa-otp-verify:ip:${requestIp(request)}`, 10, 15 * 60 * 1000);
-  enforceRateLimit(`wa-otp-verify:phone:${phone}`, 10, 15 * 60 * 60 * 1000);
+  await enforceRateLimit(`wa-otp-verify:ip:${requestIp(request)}`, 10, 15 * 60 * 1000);
+  await enforceRateLimit(`wa-otp-verify:phone:${phone}`, 10, 15 * 60 * 60 * 1000);
 
   const latest = await query(
     `select id, code_hash, attempts, expires_at, verified
@@ -1668,7 +1640,7 @@ export async function handleWaTrustedLogin(request, response) {
   const phone = normalizePhone(body.phone);
   const deviceToken = typeof body.deviceToken === "string" ? body.deviceToken : "";
   if (!validPhone(phone) || !deviceToken) throw errorWithStatus(400, "phone dan deviceToken diperlukan.");
-  enforceRateLimit(`wa-trusted-login:ip:${requestIp(request)}`, 20, 15 * 60 * 1000);
+  await enforceRateLimit(`wa-trusted-login:ip:${requestIp(request)}`, 20, 15 * 60 * 1000);
   const tokenHash = hashToken(deviceToken);
   const device = await query(
     `select id, phone, expires_at
