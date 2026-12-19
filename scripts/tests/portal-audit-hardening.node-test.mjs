@@ -428,3 +428,60 @@ test("distributed limiter protects all existing auth and public call sites", () 
   assert.ok(index.includes("!await publicTrackingByPeer(trustedRateLimitPeer(request))"));
   assert.ok(index.includes("!await publicTrackingByOrder(orderNumber)"));
 });
+
+import { moneyCents, centsAsDecimal, invoiceBalance, reserveInvoiceAmount, confirmInvoiceAmount, validatePaymentReplay } from "../../server/billing-money.mjs";
+
+test("billing money requires exact nonnegative fixed-point values and positive payment amount", () => {
+  assert.equal(moneyCents("123.45"), 12345n);
+  assert.equal(centsAsDecimal(12345n), "123.45");
+  assert.equal(moneyCents("123.4500", { database: true }), 12345n);
+  for (const invalid of [true, [], {}, "", "1e3", "1.001", "1.000", "-1", "90071992547409.92", "NaN", Infinity]) {
+    assert.throws(() => moneyCents(invalid), { statusCode: 400 });
+  }
+  assert.throws(() => moneyCents("0.00", { positive: true }), { statusCode: 400 });
+});
+
+test("billing reservation cannot create zero or exceed exact available invoice balance", () => {
+  const invoice = { grand_total: "100.00", amount_paid: "20.00", payment_status: "partial" };
+  const balance = invoiceBalance(invoice, { paid: "20.00", reserved: "79.99", invalid_amounts: "0" });
+  assert.equal(balance.available, 1n);
+  assert.equal(reserveInvoiceAmount(balance, undefined), 1n);
+  assert.equal(reserveInvoiceAmount(balance, "0.01"), 1n);
+  assert.throws(() => reserveInvoiceAmount(balance, "0.02"), { statusCode: 409 });
+  const fullyReserved = invoiceBalance(invoice, { paid: "20.00", reserved: "80.00", invalid_amounts: "0" });
+  assert.throws(() => reserveInvoiceAmount(fullyReserved, null), { statusCode: 409 });
+  assert.deepEqual(confirmInvoiceAmount(fullyReserved, "80.00"), { paid: 10000n, status: "paid" });
+});
+
+test("billing refuses historical drift, inconsistent statuses and invalid payment rows instead of rewriting balances", () => {
+  const invoice = { grand_total: "100.00", amount_paid: "20.00", payment_status: "partial" };
+  const totals = { paid: "20.00", reserved: "20.00", invalid_amounts: "0" };
+  for (const invalid of [{ ...totals, paid: "19.99" }, { ...totals, reserved: "80.01" }, { ...totals, invalid_amounts: "1" }]) {
+    assert.throws(() => invoiceBalance(invoice, invalid), { statusCode: 409 });
+  }
+  assert.throws(() => invoiceBalance({ ...invoice, payment_status: "paid" }, totals), { statusCode: 409 });
+  assert.throws(() => confirmInvoiceAmount(invoiceBalance(invoice, totals), "20.01"), { statusCode: 409 });
+});
+
+test("billing replay rejects different invoice, amount or method", () => {
+  const payment = { ref_id: 42, amount: "20.00", payment_method: "portal_manual" };
+  const request = { invoiceId: 42, requestedAmount: "20", requestedMethod: "portal_manual" };
+  assert.doesNotThrow(() => validatePaymentReplay(payment, request));
+  assert.doesNotThrow(() => validatePaymentReplay(payment, { ...request, requestedAmount: undefined }));
+  for (const changed of [{ ...request, invoiceId: 43 }, { ...request, requestedAmount: "20.01" }, { ...request, requestedMethod: "other" }]) {
+    assert.throws(() => validatePaymentReplay(payment, changed), { statusCode: 409 });
+  }
+});
+
+test("billing handlers authorize before replay, acquire invoice lock first and never rewrite invoice for unpaid transitions", () => {
+  const source = readFileSync(new URL("../../server/billing-operations.mjs", import.meta.url), "utf8");
+  const customer = source.split("export async function handleCustomerInvoices")[1].split("export async function handleAdminInvoices")[0];
+  assert.ok(customer.indexOf("await loadInvoice(invoiceId, user, { db, forUpdate: true })") < customer.indexOf("if (existing.rows[0])"));
+  assert.ok(customer.indexOf("validatePaymentReplay(existing.rows[0]") < customer.indexOf("replayed: true"));
+  assert.ok(customer.indexOf("reserveInvoiceAmount(balance, body.amount)") < customer.indexOf("insert into public.payments"));
+  const admin = source.split("export async function handleAdminPayments")[1].split("export async function handleCustomerPayments")[0];
+  assert.ok(admin.indexOf("await loadInvoice(ref.rows[0].ref_id") < admin.indexOf("const paymentResult = await db("));
+  assert.ok(admin.indexOf("confirmation = confirmInvoiceAmount") < admin.indexOf("update public.payments"));
+  assert.ok(admin.indexOf("if (confirmation)") < admin.indexOf("update public.sales_documents"));
+  assert.ok(admin.includes("await writeBillingActivity"));
+});
