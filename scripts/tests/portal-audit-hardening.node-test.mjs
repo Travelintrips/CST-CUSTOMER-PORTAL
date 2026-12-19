@@ -84,3 +84,12 @@ test("source connects durable guards before mutation and keeps vendor-rate statu
   assert.ok(index.includes("if (!isIsolatedTestAuthEnabled())"));
   assert.ok(index.includes("if (!publicTrackingByPeer"));
 });
+
+ test("DEV database bootstrap cannot alias generic database credentials", () => {
+  const source = readFileSync(new URL("../../server/secret-bootstrap.mjs", import.meta.url), "utf8");
+  const aliases = source.split("const DEVELOPMENT_ALIAS_SOURCES = [")[1].split("];")[0];
+  assert.ok(!aliases.includes("SUPABASE_DATABASE_URL_DEV"));
+  assert.ok(source.includes('if (!env[key] || !loadedKeys.includes(key)) missing.push(key)'));
+  const required = source.split("const DEVELOPMENT_STORAGE_SECRETS = [")[1].split("];")[0];
+  assert.ok(required.includes('"SUPABASE_DATABASE_URL_DEV"'));
+});
