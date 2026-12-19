@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { inspectPublicProduction } from "./public-monitor.mjs";
 import { pool, query } from "./db.mjs";
 import { authCapabilities } from "./auth-providers.mjs";
 import { getMarketplaceWhatsAppQueueStats } from "./whatsapp-service.mjs";
@@ -19,6 +20,7 @@ let healthTimer = null;
 let publicProbeTimer = null;
 let recoveryTimer = null;
 let cleanupTimer = null;
+let startupTimers = [];
 const jobInFlight = new Set();
 
 async function runWithoutOverlap(name, task) {
@@ -29,6 +31,8 @@ async function runWithoutOverlap(name, task) {
   jobInFlight.add(name);
   try {
     await task();
+  } catch {
+    console.error("[customer-portal-api] operational job failed", { job: name });
   } finally {
     jobInFlight.delete(name);
   }
@@ -118,54 +122,27 @@ export async function runOperationalHealthCheck() {
   return { status, durationMs, details, releaseId: RELEASE_ID(), instanceId: INSTANCE_ID };
 }
 
-async function fetchProbe(path) {
-  const started = Date.now();
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 8_000);
-  try {
-    const response = await fetch(new URL(path, PUBLIC_ORIGIN()), {
-      method: "GET",
-      headers: { "User-Agent": "CST-Customer-Portal-Operational-Probe/1.0" },
-      signal: controller.signal,
-      redirect: "manual",
-    });
-    const text = await response.text();
-    let body = null;
-    try { body = text ? JSON.parse(text) : null; } catch {}
-    return { path, statusCode: response.status, ok: response.ok, body, durationMs: Date.now() - started };
-  } finally {
-    clearTimeout(timeout);
-  }
-}
-
 export async function runPublicProductionProbe() {
   const started = Date.now();
-  let status = "healthy";
-  const details = { origin: PUBLIC_ORIGIN(), probes: [] };
+  let status = "failed";
+  let details = { origin: PUBLIC_ORIGIN(), probes: [] };
   try {
-    for (const path of ["/api/healthz", "/api/readyz", "/api/portal/auth/capabilities"]) {
-      const probe = await fetchProbe(path);
-      details.probes.push({
-        path: probe.path,
-        statusCode: probe.statusCode,
-        durationMs: probe.durationMs,
-      });
-      if (!probe.ok) status = "failed";
-      if (path === "/api/readyz" && probe.body?.status !== "ready") status = "failed";
-      if (path === "/api/portal/auth/capabilities") {
-        const required = ["google", "emailOtp", "password"];
-        if (required.some((key) => probe.body?.[key] !== true)) status = "degraded";
-      }
-    }
-  } catch (error) {
-    status = "failed";
-    details.error = String(error?.name === "AbortError" ? "probe_timeout" : error?.message ?? error).slice(0, 500);
+    const result = await inspectPublicProduction({
+      origin: PUBLIC_ORIGIN(), mode: IS_PRODUCTION ? "release" : "availability",
+      expectedRelease: IS_PRODUCTION ? RELEASE_ID() : undefined,
+    });
+    details = { origin: PUBLIC_ORIGIN(), ...result };
+    status = result.reason === "storage-degraded" ? "degraded" : result.ok ? "healthy" : "failed";
+  } catch {
+    details.error = "public_probe_failed";
   }
   const durationMs = Date.now() - started;
   try {
     await insertCheck({ checkName: "public_production_probe", status, durationMs, details });
-  } catch (recordError) {
-    console.error("[customer-portal-api] public probe record failed", recordError?.message ?? recordError);
+  } catch {
+    console.error("[customer-portal-api] public probe record failed");
+    status = "failed";
+    details.recorded = false;
   }
   if (status !== "healthy") {
     console.warn("[customer-portal-api] public production probe", { status, details, durationMs });
@@ -223,7 +200,7 @@ export async function runRecoveryDrill() {
       "select count(*)::int as count from public.portal_recovery_drill_scratch where run_token=$1",
       [runToken],
     );
-    rollbackVerified = Number(residue.rows[0]?.count ?? 0) === 0;
+    rollbackVerified = residue.rows.length === 1 && residue.rows[0]?.count === 0;
   } catch (error) {
     failure ??= error;
   }
@@ -318,12 +295,13 @@ export function startOperationalMonitoring() {
   recoveryTimer.unref?.();
   cleanupTimer.unref?.();
 
-  setTimeout(() => void runHealth(), 20_000).unref?.();
-  setTimeout(() => void runProbe(), 45_000).unref?.();
-  setTimeout(() => void runRecovery(), 120_000).unref?.();
+  startupTimers = [setTimeout(() => void runHealth(), 20_000), setTimeout(() => void runProbe(), 45_000), setTimeout(() => void runRecovery(), 120_000)];
+  for (const timer of startupTimers) timer.unref?.();
 }
 
 export function stopOperationalMonitoring() {
+  for (const timer of startupTimers) clearTimeout(timer);
+  startupTimers = [];
   for (const timer of [healthTimer, publicProbeTimer, recoveryTimer, cleanupTimer]) {
     if (timer) clearInterval(timer);
   }

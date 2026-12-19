@@ -50,10 +50,11 @@ describe("production runtime availability lifecycle", () => {
   it("verifies three consecutive ready front-door probes after deployment", () => {
     const workflow = readFileSync(join(process.cwd(), ".github/workflows/production-verify.yml"), "utf8");
 
-    expect(workflow).toContain("consecutive=0");
-    expect(workflow).toContain("consecutive=$((consecutive + 1))");
-    expect(workflow).toContain('if [ "$consecutive" -ge 3 ]');
-    expect(workflow).toContain("Release readiness and front door are stable across three consecutive probes.");
+    const monitor = readFileSync(join(process.cwd(), "scripts/monitor-production.mjs"), "utf8");
+    expect(workflow).toContain("node scripts/monitor-production.mjs stable");
+    expect(workflow).toContain("node scripts/monitor-production.mjs release");
+    expect(monitor).toContain("consecutiveRequired = 3");
+    expect(monitor).toContain("consecutive = result.ok ? consecutive + 1 : 0");
   });
 
   it("keeps core auth APIs available when document storage is degraded", () => {
