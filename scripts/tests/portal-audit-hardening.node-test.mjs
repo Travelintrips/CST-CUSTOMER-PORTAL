@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createHmac } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -180,5 +181,51 @@ test("database TLS configuration verifies a real loopback TLS handshake", { time
     for (const socket of sockets) socket.destroy();
     if (server?.listening) await new Promise((resolve) => server.close(resolve));
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("signed portal JWT requires consistent identity, auth version and bounded numeric lifetime", () => {
+  const previous = process.env.PORTAL_JWT_SECRET;
+  const key = "synthetic-session-regression-test-key-only";
+  process.env.PORTAL_JWT_SECRET = key;
+  try {
+    const token = createSession({ id: 42, email: "fixture@example.invalid", role: "customer", auth_version: 7 });
+    assert.equal(verifySession(token)?.authVersion, 7);
+    const [header, encoded] = token.split(".");
+    const original = JSON.parse(Buffer.from(encoded, "base64url").toString("utf8"));
+    function signed(changes) {
+      const body = Buffer.from(JSON.stringify({ ...original, ...changes })).toString("base64url");
+      const sig = createHmac("sha256", key).update(header + "." + body).digest("base64url");
+      return header + "." + body + "." + sig;
+    }
+    for (const changes of [
+      { exp: "invalid" }, { exp: String(original.exp) }, { exp: original.iat },
+      { exp: original.iat + 7 * 86400 + 1 }, { iat: original.exp + 1 }, { iat: undefined },
+      { sub: "43" }, { customerId: 0, sub: "0" }, { customerId: "42" },
+      { av: -1 }, { av: undefined }, { av: "7" }, { role: {} }, { email: " " },
+    ]) assert.equal(verifySession(signed(changes)), null, JSON.stringify(changes));
+    assert.equal(verifySession(signed({ exp: original.iat - 1 })), null);
+  } finally {
+    if (previous === undefined) delete process.env.PORTAL_JWT_SECRET;
+    else process.env.PORTAL_JWT_SECRET = previous;
+  }
+});
+
+test("OTP lookup and consume guard prohibit fallback to earlier challenges", () => {
+  const source = readFileSync(new URL("../../server/auth-providers.mjs", import.meta.url), "utf8");
+  for (const [start, end, table] of [
+    ["handleEmailOtpVerify", "handleWaOtpRequest", "portal_email_otp_codes"],
+    ["handleWaOtpVerify", "handleWaLogin", "wa_otp_codes"],
+  ]) {
+    const section = source.split("export async function " + start)[1]
+      .split("export async function " + end)[0];
+    const select = section.split("const latest = await query(")[1].split("const challenge =")[0];
+    assert.ok(select.includes("expires_at, verified"));
+    assert.ok(select.includes("order by created_at desc, id desc"));
+    assert.ok(!select.includes("verified = false"));
+    assert.ok(section.includes("challenge.verified !== false"));
+    assert.ok(section.includes("from public." + table + " newer"));
+    assert.ok(section.includes("(newer.created_at, newer.id) > (otp.created_at, otp.id)"));
+    assert.ok(section.includes("otp.verified = false and otp.expires_at > now() and otp.attempts < 5"));
   }
 });
