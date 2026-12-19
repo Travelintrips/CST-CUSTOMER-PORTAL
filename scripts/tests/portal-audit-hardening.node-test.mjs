@@ -71,7 +71,7 @@ test("invalid cookies cannot throw or create prototype properties; JWT cannot ha
 test("source connects durable guards before mutation and keeps vendor-rate status conditional",()=>{
   const source=(name)=>readFileSync(new URL("../../server/"+name,import.meta.url),"utf8");
   const paylabs=source("paylabs-service.mjs");
-  assert.ok(paylabs.indexOf("if (!paymentCredentialsMatch") < paylabs.indexOf("if (targetStatus === \"paid\" && !monetaryAmountMatches"));
+  assert.ok(paylabs.indexOf("if (!paymentCredentialsMatch(payment, verified") < paylabs.indexOf("if (targetStatus === \"paid\" && !monetaryAmountMatches"));
   assert.ok(paylabs.includes("jsonb_build_object('lastWebhook',$5::jsonb)"));
   const freight=source("freight-operations.mjs");
   assert.ok(freight.includes("where id=$1 and status='waiting_rate'"));
@@ -85,11 +85,31 @@ test("source connects durable guards before mutation and keeps vendor-rate statu
   assert.ok(index.includes("if (!publicTrackingByPeer"));
 });
 
- test("DEV database bootstrap cannot alias generic database credentials", () => {
+test("DEV database bootstrap cannot alias generic database credentials", () => {
   const source = readFileSync(new URL("../../server/secret-bootstrap.mjs", import.meta.url), "utf8");
   const aliases = source.split("const DEVELOPMENT_ALIAS_SOURCES = [")[1].split("];")[0];
   assert.ok(!aliases.includes("SUPABASE_DATABASE_URL_DEV"));
   assert.ok(source.includes('if (!env[key] || !loadedKeys.includes(key)) missing.push(key)'));
   const required = source.split("const DEVELOPMENT_STORAGE_SECRETS = [")[1].split("];")[0];
   assert.ok(required.includes('"SUPABASE_DATABASE_URL_DEV"'));
+});
+
+test("pending Paylabs links cannot be reused across merchant or environment", () => {
+  const live = { merchantId: "live-fixture", sandboxMode: false };
+  const testGateway = { merchantId: "test-fixture", sandboxMode: true };
+  const pending = { raw: { sandboxMode: false, paylabsMerchantId: "live-fixture" } };
+  assert.equal(paymentCredentialsMatch(pending, [live], null), true);
+  assert.equal(paymentCredentialsMatch(pending, [testGateway], null), false);
+  assert.equal(paymentCredentialsMatch(pending, [{ ...live, merchantId: "rotated" }], null), false);
+  assert.equal(paymentCredentialsMatch({ raw: { sandboxMode: false } }, [live], null), true);
+  assert.equal(paymentCredentialsMatch({ raw: {} }, [live], null), false);
+  const service = readFileSync(new URL("../../server/paylabs-service.mjs", import.meta.url), "utf8");
+  const reuseSites = service.split("if (existing?.payment_url && isTrustedPaylabsPaymentUrl(existing.payment_url)) {").slice(1);
+  assert.equal(reuseSites.length, 3);
+  for (const site of reuseSites) {
+    const guard = site.indexOf("if (!paymentCredentialsMatch(existing, [credentials], null))");
+    const commit = site.indexOf('await client.query("commit")');
+    assert.ok(guard >= 0 && guard < commit);
+    assert.ok(site.slice(guard, commit).includes("fail(409,"));
+  }
 });
