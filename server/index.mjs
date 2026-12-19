@@ -31,6 +31,7 @@ import {
   handleVerification,
 } from "./admin-portal.mjs";
 import { checkStorageReadiness, signedDocumentUrl, signedPaymentProofUrl, uploadPaymentProof, uploadPublicAsset, uploadOrderDocument } from "./storage.mjs";
+import { validCustomerDocumentPath } from "./document-upload-security.mjs";
 import { resolveCustomerPortalFonnteToken } from "./fonnte-config.mjs";
 import { handleMarketplaceRoute } from "./marketplace-service.mjs";
 import { createLogisticPaylabsLink, getLogisticPaylabsState, handlePaylabsAdminRoute, handlePaylabsWebhook } from "./paylabs-service.mjs";
@@ -4604,7 +4605,8 @@ async function route(request, response) {
     ]);
 
     const sign = async (path) => {
-      if (!path) return null;
+      // A row being visible does not grant access to an arbitrary object key.
+      if (!validCustomerDocumentPath(path, { customerId: Number(user.id), companyIds, allowCompanyShared: true })) return null;
       return signedDocumentUrl(path).catch(() => null);
     };
 
