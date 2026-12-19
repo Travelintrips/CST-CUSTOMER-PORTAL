@@ -511,3 +511,14 @@ test("tenant scope is used by order, invoice, document and marketplace boundarie
   // No raw company-array OR bypass remains in these API files.
   for (const text of [server, marketplace, billing]) assert.ok(!/or\s+(?:\w+\.)?company_id\s*=\s*any/i.test(text));
 });
+
+test("CP-010 rejects invalid document sizes before reading or scanning bytes", async () => {
+  let reads = 0;
+  const file = { name: "fixture.pdf", async arrayBuffer() { reads++; throw new Error("unexpected read"); } };
+  for (const size of [0, -1, 1.5, NaN, Infinity, "12", 5 * 1024 * 1024 + 1]) {
+    await assert.rejects(validateAndScanDocument(file, "application/pdf", size), {
+      statusCode: 413, code: "DOCUMENT_INVALID_SIZE",
+    });
+  }
+  assert.equal(reads, 0);
+});
