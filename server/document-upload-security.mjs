@@ -130,6 +130,9 @@ export async function scanDocumentBytes(bytes, {
 }
 
 export async function validateAndScanDocument(file, mimeType, size, scanOptions) {
+  if (!Number.isSafeInteger(size) || size <= 0 || size > MAX_BYTES) {
+    throw failure(413, "DOCUMENT_INVALID_SIZE", "Ukuran dokumen tidak sesuai batas unggahan.");
+  }
   if (!validDocumentName(file.name, mimeType)) {
     throw failure(415, "DOCUMENT_INVALID_NAME", "Nama atau ekstensi dokumen tidak sesuai format.");
   }
