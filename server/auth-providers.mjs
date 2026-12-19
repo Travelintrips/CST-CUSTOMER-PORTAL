@@ -1368,15 +1368,15 @@ export async function handleEmailOtpVerify(request, response) {
   enforceRateLimit(`email-otp-verify:email:${email}`, 10, 15 * 60 * 1000);
 
   const latest = await query(
-    `select id, code_hash, attempts, expires_at
+    `select id, code_hash, attempts, expires_at, verified
        from public.portal_email_otp_codes
-      where email = $1 and verified = false
-      order by created_at desc
+      where email = $1
+      order by created_at desc, id desc
       limit 1`,
     [email],
   );
   const challenge = latest.rows[0];
-  if (!challenge) throw errorWithStatus(401, "Tidak ada OTP aktif. Minta kode baru.");
+  if (!challenge || challenge.verified !== false) throw errorWithStatus(401, "Tidak ada OTP aktif. Minta kode baru.");
   if (new Date(challenge.expires_at).getTime() <= Date.now()) {
     throw errorWithStatus(401, "Kode OTP sudah kadaluarsa.");
   }
@@ -1405,9 +1405,14 @@ export async function handleEmailOtpVerify(request, response) {
 
   const created = await withTransaction(async (dbQuery) => {
     const consumed = await dbQuery(
-      `update public.portal_email_otp_codes
+      `update public.portal_email_otp_codes as otp
           set verified = true, expires_at = now()
-        where id = $1 and verified = false and expires_at > now() and attempts < 5
+        where otp.id = $1 and otp.verified = false and otp.expires_at > now() and otp.attempts < 5
+          and not exists (
+            select 1 from public.portal_email_otp_codes newer
+            where newer.email = otp.email
+              and (newer.created_at, newer.id) > (otp.created_at, otp.id)
+          )
         returning id`,
       [challenge.id],
     );
@@ -1481,15 +1486,15 @@ export async function handleWaOtpVerify(request, response) {
   enforceRateLimit(`wa-otp-verify:phone:${phone}`, 10, 15 * 60 * 60 * 1000);
 
   const latest = await query(
-    `select id, code_hash, attempts, expires_at
+    `select id, code_hash, attempts, expires_at, verified
        from public.wa_otp_codes
-      where phone = $1 and purpose = 'login' and verified = false
-      order by created_at desc
+      where phone = $1 and purpose = 'login'
+      order by created_at desc, id desc
       limit 1`,
     [phone],
   );
   const challenge = latest.rows[0];
-  if (!challenge) throw errorWithStatus(400, "OTP tidak ditemukan. Minta OTP baru.");
+  if (!challenge || challenge.verified !== false) throw errorWithStatus(400, "OTP tidak ditemukan atau sudah digunakan. Minta OTP baru.");
   if (new Date(challenge.expires_at).getTime() <= Date.now()) throw errorWithStatus(400, "OTP kadaluarsa. Minta OTP baru.");
   if (Number(challenge.attempts) >= 5) throw errorWithStatus(429, "Terlalu banyak percobaan. Minta OTP baru.");
   if (!(await bcrypt.compare(code, challenge.code_hash))) {
@@ -1504,12 +1509,18 @@ export async function handleWaOtpVerify(request, response) {
 
   const verifyToken = crypto.randomBytes(32).toString("hex");
   const consumed = await query(
-    `update public.wa_otp_codes
+    `update public.wa_otp_codes as otp
         set verified = true,
             verify_token = null,
             verify_token_hash = $2,
             expires_at = now() + interval '10 minutes'
-      where id = $1 and verified = false and expires_at > now() and attempts < 5
+      where otp.id = $1 and otp.verified = false and otp.expires_at > now() and otp.attempts < 5
+        and otp.purpose = 'login'
+        and not exists (
+          select 1 from public.wa_otp_codes newer
+          where newer.phone = otp.phone and newer.purpose = otp.purpose
+            and (newer.created_at, newer.id) > (otp.created_at, otp.id)
+        )
       returning id`,
     [challenge.id, hashToken(verifyToken)],
   );
