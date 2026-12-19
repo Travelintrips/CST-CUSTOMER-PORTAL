@@ -11,8 +11,9 @@ describe("customer document center", () => {
     expect(server).toContain("payment_proof_url is not null");
     expect(server).toContain("trucking_booking_stops");
     expect(server).toContain("trucking_payments");
-    expect(server).toContain("portal_customer_id=$1");
-    expect(server).toContain("company_id=any($2::int[])");
+    expect(server).toContain('tenantScopeSql({alias:"r",legacyOwner:"customer_id",companyParam:2})');
+    expect(server).toContain('tenantScopeSql({alias:"b",legacyOwner:"customer_id",companyParam:2})');
+    expect(server).toContain("validCustomerDocumentPath(path");
     expect(server).toContain("signedDocumentUrl(path)");
     expect(server).toContain(".filter((item) => Boolean(item.url))");
   });

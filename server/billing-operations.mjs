@@ -1,3 +1,4 @@
+import { tenantScopeSql } from "./tenant-scope.mjs";
 import { pool, query } from "./db.mjs";
 import { centsAsDecimal, invoiceBalance, reserveInvoiceAmount, confirmInvoiceAmount, validatePaymentReplay } from "./billing-money.mjs";
 import { signedPaymentProofUrl } from "./storage.mjs";
@@ -225,10 +226,7 @@ async function loadInvoice(id, user, { db = query, admin = false, forUpdate = fa
        from public.sales_documents
       where id = $3
         and invoice_status = 'invoiced'
-        and (
-          customer_id = $1
-          or company_id = any($2::int[])
-        )
+        and ${tenantScopeSql({ owner: "customer_id", companyParam: 2 })}
       limit 1${forUpdate ? " for update" : ""}`,
     [user.id, companyIds, documentId],
   );
@@ -253,10 +251,7 @@ async function listInvoices(user, { admin = false } = {}) {
     `select ${INVOICE_COLUMNS}
        from public.sales_documents
       where invoice_status = 'invoiced'
-        and (
-          customer_id = $1
-          or company_id = any($2::int[])
-        )
+        and ${tenantScopeSql({ owner: "customer_id", companyParam: 2 })}
       order by created_at desc
       limit 100`,
     [user.id, companyIds],
@@ -623,7 +618,7 @@ export async function handleCustomerPayments({ request, response, user, sendJson
        from public.payments p
        join public.sales_documents s on s.id = p.ref_id and p.ref_kind = 'sales'
       where s.invoice_status = 'invoiced'
-        and (s.customer_id = $1 or s.company_id = any($2::int[]))
+        and ${tenantScopeSql({ alias: "s", owner: "customer_id", companyParam: 2 })}
       order by p.created_at desc, p.id desc
       limit 200`,
     [user.id, companyIds],

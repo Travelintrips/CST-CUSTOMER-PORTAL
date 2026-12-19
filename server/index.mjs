@@ -1,4 +1,5 @@
 import { isIsolatedTestAuthEnabled } from "./portal-security-contract.mjs";
+import { tenantScopeSql } from "./tenant-scope.mjs";
 import { createDistributedRateLimiter, trustedRateLimitPeer } from "./distributed-rate-limit.mjs";
 import http from "node:http";
 import { timingSafeEqual } from "node:crypto";
@@ -993,11 +994,7 @@ async function getAccessibleCompanyIds(user) {
 }
 
 function portalOwnerPredicate(alias, emailColumn) {
-  return `(
-    ${alias}.portal_customer_id = $1
-    or lower(${alias}.${emailColumn}) = lower($2)
-    or ${alias}.company_id = any($3::int[])
-  )`;
+  return tenantScopeSql({ alias, emails: [emailColumn] });
 }
 
 async function getPortalOrganizationContext(user) {
@@ -1107,14 +1104,10 @@ async function handlePortalOrderFeed(request, response) {
               coalesce(o.grand_total, o.total_amount, o.total, 0) as grand_total,
               o.created_at
          from public.orders o
-        where (
-          lower(o.customer_email) = lower($1)
-          or lower(o.email) = lower($1)
-          or o.company_id = any($2::int[])
-        )
+        where ${tenantScopeSql({alias:"o",owner:null,emails:["customer_email","email"],customerParam:3,emailParam:1,companyParam:2})}
         order by o.created_at desc
         limit 100`,
-      [user.email, companyIds],
+      [user.email, companyIds, user.id],
     ),
     query(
       `select l.id, l.order_number, l.status, l.grand_total, l.created_at,
@@ -1148,22 +1141,17 @@ async function handlePortalOrderFeed(request, response) {
               t.alamat_pickup,t.alamat_delivery,
               coalesce(t.final_price,t.estimasi_total,0) as grand_total
          from public.trucking_booking_requests t
-        where t.portal_customer_id=$1
-           or t.customer_id=$1
-           or t.company_id=any($3::int[])
+        where ${tenantScopeSql({alias:"t",legacyOwner:"customer_id",companyParam:2})}
         order by t.created_at desc
         limit 100`,
-      params,
+      [user.id, companyIds],
     ),
     query(
       `select a.id,a.order_number,a.status,a.tracking_status,a.created_at,
               a.origin_airport,a.destination_airport,
               coalesce(a.grand_total,a.final_price_idr,a.estimated_price_idr,0) as grand_total
          from public.air_freight_orders a
-        where a.portal_customer_id=$1
-           or a.customer_id=$1
-           or lower(coalesce(a.customer_email,''))=lower($2)
-           or a.company_id=any($3::int[])
+        where ${tenantScopeSql({alias:"a",legacyOwner:"customer_id",emails:["customer_email"]})}
         order by a.created_at desc
         limit 100`,
       params,
@@ -1173,10 +1161,7 @@ async function handlePortalOrderFeed(request, response) {
               o.origin_port,o.destination_port,
               coalesce(o.grand_total,o.final_price_idr,o.estimated_price_idr,0) as grand_total
          from public.ocean_freight_orders o
-        where o.portal_customer_id=$1
-           or o.customer_id=$1
-           or lower(coalesce(o.customer_email,''))=lower($2)
-           or o.company_id=any($3::int[])
+        where ${tenantScopeSql({alias:"o",legacyOwner:"customer_id",emails:["customer_email"]})}
         order by o.created_at desc
         limit 100`,
       params,
@@ -1420,15 +1405,11 @@ async function handlePortalCompatOrders(request, response, kind) {
             set status = 'cancelled'
           where id = $1
             and status = 'draft'
-            and (
-              lower(coalesce(customer_email, '')) = lower($2)
-              or lower(coalesce(email, '')) = lower($2)
-              or company_id = any($3::int[])
-            )
+            and ${tenantScopeSql({owner:null,emails:["customer_email","email"],customerParam:4,emailParam:2,companyParam:3})}
           returning id, coalesce(id::text, '') as doc_number, status,
                     coalesce(grand_total, total_amount, total, 0) as grand_total,
                     created_at, items, line_items`,
-        [id, user.email, companyIds],
+        [id, user.email, companyIds, user.id],
       );
       if (!updated.rows[0]) {
         sendError(response, 404, "Order tidak ditemukan atau tidak dapat dibatalkan.");
@@ -1446,14 +1427,10 @@ async function handlePortalCompatOrders(request, response, kind) {
               coalesce(grand_total, total_amount, total, 0) as grand_total,
               created_at, items, line_items
          from public.orders
-        where (
-          lower(coalesce(customer_email, '')) = lower($1)
-          or lower(coalesce(email, '')) = lower($1)
-          or company_id = any($2::int[])
-        )
+        where ${tenantScopeSql({owner:null,emails:["customer_email","email"],customerParam:3,emailParam:1,companyParam:2})}
         order by created_at desc
         limit 100`,
-      [user.email, companyIds],
+      [user.email, companyIds, user.id],
     );
     sendJson(response, 200, result.rows.map(mapPortalOrder));
     return;
@@ -1471,11 +1448,7 @@ async function handlePortalCompatOrders(request, response, kind) {
             set status = 'Cancelled', updated_at = now()
           where id = $4
             and status in ('Order Received', 'New Order', 'draft')
-            and (
-              portal_customer_id = $1
-              or lower(coalesce(email, '')) = lower($2)
-              or company_id = any($3::int[])
-            )
+            and ${tenantScopeSql({emails:["email"]})}
           returning id, order_number, status, grand_total, created_at,
                     shipment_type, origin, destination`,
         params.concat(id),
@@ -1495,11 +1468,7 @@ async function handlePortalCompatOrders(request, response, kind) {
       `select id, order_number, status, grand_total, created_at,
               shipment_type, origin, destination
          from public.logistic_orders
-        where (
-          portal_customer_id = $1
-          or lower(coalesce(email, '')) = lower($2)
-          or company_id = any($3::int[])
-        )
+        where ${tenantScopeSql({emails:["email"]})}
         order by created_at desc
         limit 100`,
       [user.id, null, companyIds],
@@ -1516,11 +1485,7 @@ async function handlePortalCompatOrders(request, response, kind) {
     const result = await query(
       `select id, order_number, status, grand_total, created_at, tracking_token
          from public.portal_product_orders
-        where (
-          portal_customer_id = $1
-          or lower(coalesce(email, '')) = lower($2)
-          or company_id = any($3::int[])
-        )
+        where ${tenantScopeSql({emails:["email"]})}
         order by created_at desc
         limit 100`,
       params,
@@ -1538,12 +1503,7 @@ async function handlePortalCompatOrders(request, response, kind) {
       `select id, request_number, request_type, trade_type, status,
               total_estimated_price, total_quoted_price, package_name_snapshot, created_at
          from public.customer_service_requests
-        where (
-          portal_customer_id = $1
-          or customer_id = $1
-          or lower(coalesce(customer_email, '')) = lower($2)
-          or company_id = any($3::int[])
-        )
+        where ${tenantScopeSql({legacyOwner:"customer_id",emails:["customer_email"]})}
         order by created_at desc
         limit 100`,
       params,
@@ -1566,9 +1526,7 @@ async function handlePortalDashboardStats(request, response) {
               count(*) filter (where status not in ('Completed','Cancelled','completed','cancelled','delivered'))::int as active,
               count(*) filter (where status in ('Completed','completed','delivered','done'))::int as completed
          from public.logistic_orders
-        where portal_customer_id = $1
-           or lower(coalesce(email, '')) = lower($2)
-           or company_id = any($3::int[])`,
+        where ${tenantScopeSql({emails:["email"]})}`,
       params,
     ),
     query(
@@ -1576,9 +1534,7 @@ async function handlePortalDashboardStats(request, response) {
               count(*) filter (where status not in ('Completed','Cancelled','completed','cancelled','delivered'))::int as active,
               count(*) filter (where status in ('Completed','completed','delivered','done'))::int as completed
          from public.portal_product_orders
-        where portal_customer_id = $1
-           or lower(coalesce(email, '')) = lower($2)
-           or company_id = any($3::int[])`,
+        where ${tenantScopeSql({emails:["email"]})}`,
       params,
     ),
     query(
@@ -1586,10 +1542,7 @@ async function handlePortalDashboardStats(request, response) {
               count(*) filter (where status not in ('completed','cancelled','done','rejected'))::int as active,
               count(*) filter (where status in ('completed','done'))::int as completed
          from public.customer_service_requests
-        where portal_customer_id = $1
-           or customer_id = $1
-           or lower(coalesce(customer_email, '')) = lower($2)
-           or company_id = any($3::int[])`,
+        where ${tenantScopeSql({legacyOwner:"customer_id",emails:["customer_email"]})}`,
       params,
     ),
     query(
@@ -1597,20 +1550,15 @@ async function handlePortalDashboardStats(request, response) {
               count(*) filter (where status not in ('completed','cancelled'))::int as active,
               count(*) filter (where status = 'completed')::int as completed
          from public.trucking_booking_requests
-        where portal_customer_id = $1
-           or customer_id = $1
-           or company_id = any($3::int[])`,
-      params,
+        where ${tenantScopeSql({legacyOwner:"customer_id",companyParam:2})}`,
+      [user.id, companyIds],
     ),
     query(
       `select count(*)::int as total,
               count(*) filter (where coalesce(tracking_status,status) not in ('completed','delivered','cancelled'))::int as active,
               count(*) filter (where coalesce(tracking_status,status) in ('completed','delivered'))::int as completed
          from public.air_freight_orders
-        where portal_customer_id = $1
-           or customer_id = $1
-           or lower(coalesce(customer_email,'')) = lower($2)
-           or company_id = any($3::int[])`,
+        where ${tenantScopeSql({legacyOwner:"customer_id",emails:["customer_email"]})}`,
       params,
     ),
     query(
@@ -1618,10 +1566,7 @@ async function handlePortalDashboardStats(request, response) {
               count(*) filter (where coalesce(tracking_status,status) not in ('completed','delivered','cancelled'))::int as active,
               count(*) filter (where coalesce(tracking_status,status) in ('completed','delivered'))::int as completed
          from public.ocean_freight_orders
-        where portal_customer_id = $1
-           or customer_id = $1
-           or lower(coalesce(customer_email,'')) = lower($2)
-           or company_id = any($3::int[])`,
+        where ${tenantScopeSql({legacyOwner:"customer_id",emails:["customer_email"]})}`,
       params,
     ),
     query(
@@ -1630,7 +1575,7 @@ async function handlePortalDashboardStats(request, response) {
                 filter (where payment_status <> 'paid'), 0) as outstanding_amount
          from public.sales_documents
         where invoice_status = 'invoiced'
-          and (customer_id = $1 or company_id = any($2::int[]))`,
+          and ${tenantScopeSql({owner:"customer_id",companyParam:2})}`,
       [user.id, companyIds],
     ),
   ]);
@@ -1682,12 +1627,7 @@ async function getOwnedServiceRequest(user, requestId) {
             notes, admin_notes, created_at, updated_at, submitted_at
        from public.customer_service_requests
       where id = $1
-        and (
-          portal_customer_id = $2
-          or customer_id = $2
-          or company_id = any($3::int[])
-          or lower(customer_email) = lower($4)
-        )
+        and ${tenantScopeSql({legacyOwner:"customer_id",emails:["customer_email"],customerParam:2,companyParam:3,emailParam:4})}
       limit 1`,
     [requestId, user.id, companyIds, user.email],
   );
@@ -1745,12 +1685,7 @@ async function handleCustomerServiceRoutes(request, response, url, user, body = 
               created_at, updated_at
          from public.customer_service_requests
         where request_number = $1
-          and (
-            portal_customer_id = $2
-            or customer_id = $2
-            or company_id = any($3::int[])
-            or lower(customer_email) = lower($4)
-          )
+          and ${tenantScopeSql({legacyOwner:"customer_id",emails:["customer_email"],customerParam:2,companyParam:3,emailParam:4})}
         limit 1`,
       [requestNumber, user.id, companyIds, user.email],
     );
@@ -2409,11 +2344,7 @@ async function getOwnedLogisticOrder(user, orderNumber) {
     `select *
        from public.logistic_orders
       where order_number = $1
-        and (
-          portal_customer_id = $2
-          or lower(email) = lower($3)
-          or company_id = any($4::int[])
-        )
+        and ${tenantScopeSql({emails:["email"],customerParam:2,emailParam:3,companyParam:4})}
       limit 1`,
     [orderNumber, user.id, user.email, companyIds],
   );
@@ -4538,11 +4469,7 @@ async function route(request, response) {
            from public.customer_service_request_documents d
            join public.customer_service_requests r on r.id=d.request_id
           where d.file_url is not null
-            and (
-              r.portal_customer_id=$1
-              or r.customer_id=$1
-              or r.company_id=any($2::int[])
-            )
+            and ${tenantScopeSql({alias:"r",legacyOwner:"customer_id",companyParam:2})}
           order by d.created_at desc
           limit 100`,
         [user.id, companyIds],
@@ -4551,11 +4478,7 @@ async function route(request, response) {
         `select id,order_number,payment_proof_url,payment_status,created_at
            from public.logistic_orders
           where payment_proof_url is not null
-            and (
-              portal_customer_id=$1
-              or company_id=any($2::int[])
-              or lower(email)=lower($3)
-            )
+            and ${tenantScopeSql({emails:["email"],companyParam:2,emailParam:3})}
           order by created_at desc
           limit 100`,
         [user.id, companyIds, user.email],
@@ -4565,11 +4488,7 @@ async function route(request, response) {
            from public.trucking_booking_stops s
            join public.trucking_booking_requests b on b.id=s.booking_id
           where s.pod_path is not null
-            and (
-              b.portal_customer_id=$1
-              or b.customer_id=$1
-              or b.company_id=any($2::int[])
-            )
+            and ${tenantScopeSql({alias:"b",legacyOwner:"customer_id",companyParam:2})}
           order by s.created_at desc
           limit 100`,
         [user.id, companyIds],
@@ -4579,11 +4498,7 @@ async function route(request, response) {
            from public.trucking_payments p
            join public.trucking_booking_requests b on b.id=p.booking_id
           where p.proof_path is not null
-            and (
-              b.portal_customer_id=$1
-              or b.customer_id=$1
-              or b.company_id=any($2::int[])
-            )
+            and ${tenantScopeSql({alias:"b",legacyOwner:"customer_id",companyParam:2})}
           order by p.created_at desc
           limit 100`,
         [user.id, companyIds],

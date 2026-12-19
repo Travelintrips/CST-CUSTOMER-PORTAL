@@ -485,3 +485,29 @@ test("billing handlers authorize before replay, acquire invoice lock first and n
   assert.ok(admin.indexOf("if (confirmation)") < admin.indexOf("update public.sales_documents"));
   assert.ok(admin.includes("await writeBillingActivity"));
 });
+
+import { tenantScopeSql } from "../../server/tenant-scope.mjs";
+
+test("tenant scope centralizes company membership and disables email fallback on assigned rows", () => {
+  const scope = tenantScopeSql({ alias: "r", legacyOwner: "customer_id", emails: ["customer_email"] });
+  assert.ok(scope.includes("r.company_id is not null"));
+  assert.ok(scope.includes("r.company_id = any($3::int[])"));
+  assert.ok(scope.includes("tenant_member.portal_customer_id = $1 and tenant_member.is_active = true"));
+  assert.ok(scope.includes("r.company_id is null and"));
+  assert.ok(scope.includes("r.portal_customer_id is null and r.customer_id is null"));
+  assert.ok(scope.includes("lower(nullif(trim($2::text), ''))"));
+  assert.throws(() => tenantScopeSql({ alias: "r;select" }), /Invalid tenant column/);
+  assert.throws(() => tenantScopeSql({ customerParam: 0 }), /Invalid tenant parameter/);
+});
+
+test("tenant scope is used by order, invoice, document and marketplace boundaries", () => {
+  const server = readFileSync(new URL("../../server/index.mjs", import.meta.url), "utf8");
+  const marketplace = readFileSync(new URL("../../server/marketplace-operations.mjs", import.meta.url), "utf8");
+  const billing = readFileSync(new URL("../../server/billing-operations.mjs", import.meta.url), "utf8");
+  assert.ok((server.match(/tenantScopeSql\(/g) || []).length >= 25);
+  assert.ok(marketplace.includes('return tenantScopeSql({ alias, emails: ["buyer_email"]'));
+  assert.ok(billing.includes('tenantScopeSql({ owner: "customer_id", companyParam: 2 })'));
+  assert.ok(billing.includes('tenantScopeSql({ alias: "s", owner: "customer_id", companyParam: 2 })'));
+  // No raw company-array OR bypass remains in these API files.
+  for (const text of [server, marketplace, billing]) assert.ok(!/or\s+(?:\w+\.)?company_id\s*=\s*any/i.test(text));
+});
