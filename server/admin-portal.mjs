@@ -2465,14 +2465,13 @@ async function handleServiceOperations(ctx) {
         purpose: "ocean_vendor_rate",
       });
       const vendorFormUrl = `/ocean-freight-vendor-form/${token}`;
-      await query(
+      const changed = await query(
         `update public.ocean_freight_orders
-            set status=case when status in ('draft','submitted') then 'waiting_rate' else status end,
-                tracking_status=case when tracking_status in ('draft','submitted') then 'waiting_rate' else tracking_status end,
-                updated_at=now()
-          where id=$1`,
+            set status='waiting_rate', tracking_status='waiting_rate', updated_at=now()
+          where id=$1 and status in ('draft','submitted','waiting_rate')`,
         [row.id],
       );
+      if (changed.rowCount !== 1) return adminError(ctx, 409, "Status order tidak mengizinkan permintaan rate baru.");
       ctx.sendJson(response, 200, { ok: true, action, status: "waiting_rate", vendorFormUrl, service: row.service_key, id: row.id });
       return;
     }

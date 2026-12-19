@@ -1,3 +1,4 @@
+import { tenantScopeSql } from "./tenant-scope.mjs";
 import { createHash } from "node:crypto";
 import { pool, query } from "./db.mjs";
 import {
@@ -325,11 +326,7 @@ async function accessibleCompanyIds(user, db = query) {
 }
 
 function ownerSql(alias = "r", start = 1) {
-  return `(
-    ${alias}.portal_customer_id = $${start}
-    or lower(coalesce(${alias}.buyer_email, '')) = lower($${start + 1})
-    or ${alias}.company_id = any($${start + 2}::int[])
-  )`;
+  return tenantScopeSql({ alias, emails: ["buyer_email"], customerParam: start, emailParam: start + 1, companyParam: start + 2 });
 }
 
 async function withTransaction(work) {

@@ -1,4 +1,6 @@
+import { tenantScopeSql } from "./tenant-scope.mjs";
 import { pool, query } from "./db.mjs";
+import { centsAsDecimal, invoiceBalance, reserveInvoiceAmount, confirmInvoiceAmount, validatePaymentReplay } from "./billing-money.mjs";
 import { signedPaymentProofUrl } from "./storage.mjs";
 import {
   bestEffortNotificationWrite,
@@ -7,7 +9,6 @@ import {
 } from "./notification-service.mjs";
 
 const INVOICEABLE_STATUSES = new Set(["confirmed", "done", "completed"]);
-const PAYMENT_STATUSES = new Set(["pending"]);
 const ADMIN_PAYMENT_STATUSES = new Set(["paid", "failed", "expired", "cancelled"]);
 const PAYMENT_TRANSITIONS = {
   pending: new Set(["paid", "failed", "expired", "cancelled"]),
@@ -29,13 +30,6 @@ function integer(value, label) {
   return parsed;
 }
 
-function decimal(value, label, { positive = false } = {}) {
-  const parsed = Number(value);
-  if (!Number.isFinite(parsed) || (positive ? parsed <= 0 : parsed < 0)) {
-    fail(400, `${label} tidak valid.`);
-  }
-  return Math.round(parsed * 100) / 100;
-}
 
 function text(value, fallback = null) {
   return typeof value === "string" && value.trim() ? value.trim() : fallback;
@@ -232,10 +226,7 @@ async function loadInvoice(id, user, { db = query, admin = false, forUpdate = fa
        from public.sales_documents
       where id = $3
         and invoice_status = 'invoiced'
-        and (
-          customer_id = $1
-          or company_id = any($2::int[])
-        )
+        and ${tenantScopeSql({ owner: "customer_id", companyParam: 2 })}
       limit 1${forUpdate ? " for update" : ""}`,
     [user.id, companyIds, documentId],
   );
@@ -260,15 +251,26 @@ async function listInvoices(user, { admin = false } = {}) {
     `select ${INVOICE_COLUMNS}
        from public.sales_documents
       where invoice_status = 'invoiced'
-        and (
-          customer_id = $1
-          or company_id = any($2::int[])
-        )
+        and ${tenantScopeSql({ owner: "customer_id", companyParam: 2 })}
       order by created_at desc
       limit 100`,
     [user.id, companyIds],
   );
   return result.rows.map(mapInvoice);
+}
+
+
+async function loadPaymentTotals(db, invoiceId) {
+  const result = await db(
+    `select coalesce(sum(amount) filter (where status = 'paid'), 0) as paid,
+            coalesce(sum(amount) filter (where status = 'pending'), 0) as reserved,
+            count(*) filter (where status in ('paid', 'pending') and
+              (amount is null or amount <= 0 or amount <> trunc(amount::numeric, 2))) as invalid_amounts
+       from public.payments
+      where ref_kind = 'sales' and ref_id = $1`,
+    [invoiceId],
+  );
+  return result.rows[0];
 }
 
 async function paymentsForInvoice(id, db = query) {
@@ -350,6 +352,9 @@ export async function handleCustomerInvoices({ request, response, user, sendJson
       return;
     }
     const result = await withTransaction(async (db) => {
+      // Lock and authorize the invoice before any payment details can be replayed.
+      const invoice = await loadInvoice(invoiceId, user, { db, forUpdate: true });
+      const requestedMethod = text(body.paymentMethod, "portal_manual");
       await db("select pg_advisory_xact_lock(hashtextextended($1, 0))", [key]);
       const existing = await db(
         `select id, ref_kind, ref_id, ref_doc_number, amount, status, provider,
@@ -362,33 +367,15 @@ export async function handleCustomerInvoices({ request, response, user, sendJson
         [key],
       );
       if (existing.rows[0]) {
-        if (Number(existing.rows[0].ref_id) !== integer(invoiceId, "Invoice")) {
-          fail(409, "Idempotency-Key sudah digunakan untuk invoice lain.");
-        }
+        validatePaymentReplay(existing.rows[0], { invoiceId: invoice.id, requestedAmount: body.amount, requestedMethod });
         return { payment: mapPayment(existing.rows[0]), replayed: true };
       }
 
-      const invoice = await loadInvoice(invoiceId, user, { db, forUpdate: true });
       if (!INVOICEABLE_STATUSES.has(invoice.status)) {
         fail(409, "Order belum selesai atau tidak dapat dibayar.");
       }
-      const outstanding = Math.max(0, Number(invoice.grand_total) - Number(invoice.amount_paid));
-      if (outstanding <= 0 || invoice.payment_status === "paid") {
-        fail(409, "Invoice sudah lunas.");
-      }
-      const reserved = await db(
-        `select coalesce(sum(amount), 0) as amount
-           from public.payments
-          where ref_kind = 'sales'
-            and ref_id = $1
-            and status = any($2::payment_status[])`,
-        [invoice.id, [...PAYMENT_STATUSES]],
-      );
-      const available = outstanding - Number(reserved.rows[0].amount ?? 0);
-      const amount = body.amount == null ? available : decimal(body.amount, "Nominal pembayaran", { positive: true });
-      if (amount > available + 0.005) {
-        fail(409, "Nominal pembayaran melebihi sisa invoice.");
-      }
+      const balance = invoiceBalance(invoice, await loadPaymentTotals(db, invoice.id));
+      const amount = centsAsDecimal(reserveInvoiceAmount(balance, body.amount));
       const payment = await db(
         `insert into public.payments
           (ref_kind, ref_id, ref_doc_number, amount, status, provider,
@@ -403,7 +390,7 @@ export async function handleCustomerInvoices({ request, response, user, sendJson
           amount,
           `portal-${invoice.id}-${key}`,
           key,
-          text(body.paymentMethod, "portal_manual"),
+          requestedMethod,
           JSON.stringify({ source: "customer_portal", idempotencyKey: key }),
         ],
       );
@@ -411,7 +398,7 @@ export async function handleCustomerInvoices({ request, response, user, sendJson
         user,
         action: "sales_payment_submitted",
         invoice,
-        newValue: { paymentId: payment.rows[0].id, amount, status: "pending" },
+        newValue: { paymentId: payment.rows[0].id, amount: Number(amount), status: "pending" },
         deduplicationKey: `sales-payment-submitted:${payment.rows[0].id}`,
         description: `Payment customer untuk invoice ${invoice.invoice_number ?? invoice.doc_number} dibuat.`,
       });
@@ -420,7 +407,7 @@ export async function handleCustomerInvoices({ request, response, user, sendJson
         type: "sales_payment_submitted",
         title: "Payment customer masuk",
         message: `Customer mengajukan payment untuk invoice ${invoice.invoice_number ?? invoice.doc_number}.`,
-        payload: { paymentId: payment.rows[0].id, paymentStatus: "pending", amount },
+        payload: { paymentId: payment.rows[0].id, paymentStatus: "pending", amount: Number(amount) },
       });
       return { payment: mapPayment(payment.rows[0]), replayed: false };
     });
@@ -527,14 +514,18 @@ export async function handleAdminPayments({ request, response, user, sendJson, s
     return;
   }
   const result = await withTransaction(async (db) => {
+    const id = integer(paymentId, "Payment");
+    const ref = await db("select ref_id from public.payments where id = $1 and ref_kind = 'sales'", [id]);
+    if (!ref.rows[0]) fail(404, "Payment tidak ditemukan.");
+    const invoice = await loadInvoice(ref.rows[0].ref_id, user, { db, admin: true, forUpdate: true });
     const paymentResult = await db(
       `select p.id, p.ref_kind, p.ref_id, p.ref_doc_number, p.amount, p.status, p.provider,
               p.provider_order_id, p.provider_merchant_trade_no, p.payment_method,
               p.payment_url, p.expired_at, p.paid_at, p.created_at, p.updated_at
          from public.payments p
-        where p.id = $1 and p.ref_kind = 'sales'
+        where p.id = $1 and p.ref_kind = 'sales' and p.ref_id = $2
         for update`,
-      [integer(paymentId, "Payment")],
+      [id, invoice.id],
     );
     const payment = paymentResult.rows[0];
     if (!payment) fail(404, "Payment tidak ditemukan.");
@@ -545,18 +536,13 @@ export async function handleAdminPayments({ request, response, user, sendJson, s
     if (!PAYMENT_TRANSITIONS[payment.status]?.has(nextStatus)) {
       fail(409, `Payment ${payment.status} tidak dapat diubah menjadi ${nextStatus}.`);
     }
-    const docResult = await db(
-      `select ${INVOICE_COLUMNS}
-         from public.sales_documents
-        where id = $1
-        for update`,
-      [payment.ref_id],
-    );
-    const invoice = docResult.rows[0];
-    if (!invoice) fail(409, "Sales document untuk payment tidak ditemukan.");
+    let confirmation = null;
     if (nextStatus === "paid") {
-      const paid = Number(invoice.amount_paid) + Number(payment.amount);
-      if (paid > Number(invoice.grand_total) + 0.005) fail(409, "Total payment melebihi grand total invoice.");
+      if (invoice.invoice_status !== "invoiced" || !INVOICEABLE_STATUSES.has(invoice.status)) {
+        fail(409, "Invoice belum diterbitkan atau tidak dapat dibayar.");
+      }
+      const balance = invoiceBalance(invoice, await loadPaymentTotals(db, invoice.id));
+      confirmation = confirmInvoiceAmount(balance, payment.amount);
     }
     const updatedPayment = await db(
       `update public.payments
@@ -569,32 +555,22 @@ export async function handleAdminPayments({ request, response, user, sendJson, s
                   payment_url, expired_at, paid_at, created_at, updated_at`,
       [payment.id, nextStatus],
     );
-    const totals = await db(
-      `select coalesce(sum(amount) filter (where status = 'paid'), 0) as amount_paid
-         from public.payments
-        where ref_kind = 'sales' and ref_id = $1`,
-      [invoice.id],
-    );
-    const amountPaid = Number(totals.rows[0].amount_paid ?? 0);
-    await db(
-      `update public.sales_documents
-          set amount_paid = $2,
-              payment_status = case
-                when $2 >= grand_total then 'paid'::sales_payment_status
-                when $2 > 0 then 'partial'::sales_payment_status
-                else 'unpaid'::sales_payment_status
-              end,
-              updated_at = now()
-        where id = $1`,
-      [invoice.id, amountPaid],
-    );
-    const updatedInvoice = {
-      ...invoice,
-      amount_paid: amountPaid,
-      payment_status: amountPaid >= Number(invoice.grand_total)
-        ? "paid"
-        : amountPaid > 0 ? "partial" : "unpaid",
-    };
+    let updatedInvoice = invoice;
+    if (confirmation) {
+      const amount = centsAsDecimal(confirmation.paid);
+      const updated = await db(
+        `update public.sales_documents
+            set amount_paid = $2,
+                payment_status = $3::sales_payment_status,
+                updated_at = now()
+          where id = $1
+          returning ${INVOICE_COLUMNS}`,
+        [invoice.id, amount, confirmation.status],
+      );
+      updatedInvoice = updated.rows[0];
+      if (!updatedInvoice) fail(409, "Invoice tidak dapat diperbarui.");
+    }
+    const amountPaid = Number(updatedInvoice.amount_paid ?? 0);
     await writeBillingActivity(db, {
       user,
       action: "sales_payment_status_changed",
@@ -642,7 +618,7 @@ export async function handleCustomerPayments({ request, response, user, sendJson
        from public.payments p
        join public.sales_documents s on s.id = p.ref_id and p.ref_kind = 'sales'
       where s.invoice_status = 'invoiced'
-        and (s.customer_id = $1 or s.company_id = any($2::int[]))
+        and ${tenantScopeSql({ alias: "s", owner: "customer_id", companyParam: 2 })}
       order by p.created_at desc, p.id desc
       limit 200`,
     [user.id, companyIds],

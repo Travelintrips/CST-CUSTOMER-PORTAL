@@ -1,3 +1,4 @@
+import { validateAndScanDocument, validateAndScanMedia, validObjectPath } from "./document-upload-security.mjs";
 import crypto from "node:crypto";
 import { createClient } from "@supabase/supabase-js";
 import WebSocket from "ws";
@@ -160,7 +161,9 @@ export async function checkStorageReadiness() {
 function safeFileName(name) {
   const normalized = String(name || "document").normalize("NFKC");
   const clean = normalized.replace(/[^a-zA-Z0-9._-]+/g, "-").replace(/^-+|-+$/g, "");
-  return clean.slice(0, 120) || "document";
+  if (clean.length <= 120) return clean || "document";
+  const suffix = clean.match(/\.[a-zA-Z0-9]{1,10}$/)?.[0] || "";
+  return clean.slice(0, 120 - suffix.length) + suffix;
 }
 
 function extensionForMime(mimeType) {
@@ -193,6 +196,10 @@ export function validateDocumentFile(file, { ocr = false } = {}) {
   return { mimeType, size };
 }
 
+async function validatedDocumentBytes(file, mimeType, size) {
+  return validateAndScanDocument(file, mimeType, size);
+}
+
 export function documentType(value) {
   const type = String(value || "").trim().toLowerCase();
   if (!ALLOWED_DOCUMENT_TYPES.has(type)) {
@@ -209,7 +216,7 @@ export function customerObjectPrefix(customerId, companyId) {
 }
 
 async function storageRemove(storage, path) {
-  if (!path || typeof path !== "string" || !path.startsWith("customers/")) return;
+  if (!validObjectPath(path, "customers/")) return;
   await ensurePrivateBucket(storage);
   const { error } = await storage.supabase.storage.from(storage.bucket).remove([path]);
   if (error) throw error;
@@ -219,7 +226,7 @@ export async function uploadOrderDocument({ customerId, companyId, file }) {
   const { mimeType, size } = validateDocumentFile(file);
   const storage = client();
   await ensurePrivateBucket(storage);
-  const buffer = Buffer.from(await file.arrayBuffer());
+  const buffer = await validatedDocumentBytes(file, mimeType, size);
   const path = `${customerObjectPrefix(customerId, companyId)}/order-documents/${crypto.randomUUID()}-${safeFileName(file.name || `document.${extensionForMime(mimeType)}`)}`;
   const { error } = await storage.supabase.storage.from(storage.bucket).upload(path, buffer, {
     contentType: mimeType,
@@ -243,7 +250,7 @@ export async function uploadDocument({ customerId, companyId, documentType: type
   const { mimeType, size } = validateDocumentFile(file);
   const storage = client();
   await ensurePrivateBucket(storage);
-  const buffer = Buffer.from(await file.arrayBuffer());
+  const buffer = await validatedDocumentBytes(file, mimeType, size);
   const path = `${customerObjectPrefix(customerId, companyId)}/${normalizedType}/${crypto.randomUUID()}-${safeFileName(file.name || `document.${extensionForMime(mimeType)}`)}`;
   const { error } = await storage.supabase.storage.from(storage.bucket).upload(path, buffer, {
     contentType: mimeType,
@@ -269,7 +276,7 @@ export async function uploadVendorFeaturedPaymentProof({ vendorId, requestId, fi
   const path = `vendor-featured-payment-proofs/vendor-${Number(vendorId)}/request-${Number(requestId)}/${crypto.randomUUID()}-${safeFileName(file.name || `proof.${extensionForMime(mimeType)}`)}`;
   const { error } = await storage.supabase.storage.from(storage.bucket).upload(
     path,
-    Buffer.from(await file.arrayBuffer()),
+    await validatedDocumentBytes(file, mimeType, size),
     { contentType: mimeType, cacheControl: "0", upsert: false },
   );
   if (error) {
@@ -283,7 +290,7 @@ export async function uploadVendorFeaturedPaymentProof({ vendorId, requestId, fi
 export async function signedVendorFeaturedPaymentProofUrl({ vendorId, requestId, path }) {
   const normalizedPath = String(path || "");
   const prefix = `vendor-featured-payment-proofs/vendor-${Number(vendorId)}/request-${Number(requestId)}/`;
-  if (!normalizedPath.startsWith(prefix)) {
+  if (!validObjectPath(normalizedPath, prefix)) {
     const error = new Error("Object path bukti pembayaran featured tidak valid.");
     error.statusCode = 404;
     throw error;
@@ -308,7 +315,7 @@ export async function uploadMarketplacePod({ poId, shipmentId, file }) {
   const path = `marketplace-pod/po-${Number(poId)}/shipment-${Number(shipmentId)}/${crypto.randomUUID()}-${safeFileName(file.name || `pod.${extensionForMime(mimeType)}`)}`;
   const { error } = await storage.supabase.storage.from(storage.bucket).upload(
     path,
-    Buffer.from(await file.arrayBuffer()),
+    await validatedDocumentBytes(file, mimeType, size),
     { contentType: mimeType, cacheControl: "0", upsert: false },
   );
   if (error) {
@@ -322,7 +329,7 @@ export async function uploadMarketplacePod({ poId, shipmentId, file }) {
 export async function signedMarketplacePodUrl({ poId, shipmentId, path }) {
   const normalizedPath = String(path || "");
   const prefix = `marketplace-pod/po-${Number(poId)}/shipment-${Number(shipmentId)}/`;
-  if (!normalizedPath.startsWith(prefix)) {
+  if (!validObjectPath(normalizedPath, prefix)) {
     const error = new Error("Object path POD marketplace tidak valid.");
     error.statusCode = 404;
     throw error;
@@ -348,7 +355,7 @@ export async function uploadTruckingPaymentProof({ bookingId, file }) {
   const path = `trucking-payment-proofs/booking-${Number(bookingId)}/${crypto.randomUUID()}-${safeFileName(file.name || `proof.${extensionForMime(mimeType)}`)}`;
   const { error } = await storage.supabase.storage.from(storage.bucket).upload(
     path,
-    Buffer.from(await file.arrayBuffer()),
+    await validatedDocumentBytes(file, mimeType, size),
     { contentType: mimeType, cacheControl: "0", upsert: false },
   );
   if (error) {
@@ -362,7 +369,7 @@ export async function uploadTruckingPaymentProof({ bookingId, file }) {
 export async function signedTruckingPaymentProofUrl({ bookingId, path }) {
   const normalizedPath = String(path || "");
   const prefix = `trucking-payment-proofs/booking-${Number(bookingId)}/`;
-  if (!normalizedPath.startsWith(prefix)) {
+  if (!validObjectPath(normalizedPath, prefix)) {
     const error = new Error("Object path bukti pembayaran trucking tidak valid.");
     error.statusCode = 404;
     throw error;
@@ -387,7 +394,7 @@ export async function uploadTruckingPod({ bookingId, stopId, file }) {
   const path = `trucking-pod/booking-${Number(bookingId)}/stop-${Number(stopId)}/${crypto.randomUUID()}-${safeFileName(file.name || `pod.${extensionForMime(mimeType)}`)}`;
   const { error } = await storage.supabase.storage.from(storage.bucket).upload(
     path,
-    Buffer.from(await file.arrayBuffer()),
+    await validatedDocumentBytes(file, mimeType, size),
     { contentType: mimeType, cacheControl: "0", upsert: false },
   );
   if (error) {
@@ -401,7 +408,7 @@ export async function uploadTruckingPod({ bookingId, stopId, file }) {
 export async function signedTruckingPodUrl({ bookingId, stopId, path }) {
   const normalizedPath = String(path || "");
   const prefix = `trucking-pod/booking-${Number(bookingId)}/stop-${Number(stopId)}/`;
-  if (!normalizedPath.startsWith(prefix)) {
+  if (!validObjectPath(normalizedPath, prefix)) {
     const error = new Error("Object path POD trucking tidak valid.");
     error.statusCode = 404;
     throw error;
@@ -426,7 +433,7 @@ export async function uploadMarketplacePaymentProof({ poId, file }) {
   const path = `marketplace-payment-proofs/po-${Number(poId)}/${crypto.randomUUID()}-${safeFileName(file.name || `proof.${extensionForMime(mimeType)}`)}`;
   const { error } = await storage.supabase.storage.from(storage.bucket).upload(
     path,
-    Buffer.from(await file.arrayBuffer()),
+    await validatedDocumentBytes(file, mimeType, size),
     { contentType: mimeType, cacheControl: "0", upsert: false },
   );
   if (error) {
@@ -440,7 +447,7 @@ export async function uploadMarketplacePaymentProof({ poId, file }) {
 export async function signedMarketplacePaymentProofUrl({ poId, path }) {
   const normalizedPath = String(path || "");
   const prefix = `marketplace-payment-proofs/po-${Number(poId)}/`;
-  if (!normalizedPath.startsWith(prefix)) {
+  if (!validObjectPath(normalizedPath, prefix)) {
     const error = new Error("Object path bukti pembayaran marketplace tidak valid.");
     error.statusCode = 404;
     throw error;
@@ -461,7 +468,7 @@ export async function signedMarketplacePaymentProofUrl({ poId, path }) {
 export async function deleteMarketplacePaymentProof({ poId, path }) {
   const normalizedPath = String(path || "");
   const prefix = `marketplace-payment-proofs/po-${Number(poId)}/`;
-  if (!normalizedPath.startsWith(prefix)) return;
+  if (!validObjectPath(normalizedPath, prefix)) return;
   const storage = client();
   await ensurePrivateBucket(storage);
   const { error } = await storage.supabase.storage.from(storage.bucket).remove([normalizedPath]);
@@ -476,7 +483,7 @@ export async function uploadPaymentProof({ token, file }) {
   const path = `payment-proofs/${tokenHash}/${crypto.randomUUID()}-${safeFileName(file.name || `proof.${extensionForMime(mimeType)}`)}`;
   const { error } = await storage.supabase.storage.from(storage.bucket).upload(
     path,
-    Buffer.from(await file.arrayBuffer()),
+    await validatedDocumentBytes(file, mimeType, size),
     { contentType: mimeType, cacheControl: "0", upsert: false },
   );
   if (error) {
@@ -546,7 +553,7 @@ export async function uploadPublicAsset({ prefix, file }) {
   }
   const storage = publicAssetStorage();
   const cleanPrefix = String(prefix || "portal-assets").replace(/^\/+|\/+$/g, "");
-  if (!cleanPrefix || cleanPrefix.split("/").some((part) => part === "." || part === ".." || part.includes("\\"))) {
+  if (!validObjectPath(cleanPrefix)) {
     const error = new Error("Prefix aset tidak valid.");
     error.statusCode = 400;
     throw error;
@@ -554,7 +561,7 @@ export async function uploadPublicAsset({ prefix, file }) {
   const path = `${cleanPrefix}/${crypto.randomUUID()}-${safeFileName(file.name || "asset")}`;
   const { error } = await storage.supabase.storage.from(storage.bucket).upload(
     path,
-    Buffer.from(await file.arrayBuffer()),
+    await validateAndScanMedia(file, mimeType, size, MAX_FILE_BYTES),
     { contentType: mimeType, cacheControl: "3600", upsert: false },
   );
   if (error) {
@@ -574,7 +581,7 @@ export async function uploadPublicAsset({ prefix, file }) {
 export async function deletePublicAsset(path) {
   const storage = publicAssetStorage();
   const normalized = String(path || "");
-  if (!normalized || normalized.split("/").some((part) => part === "." || part === ".." || part.includes("\\"))) return;
+  if (!validObjectPath(normalized)) return;
   const { error } = await storage.supabase.storage.from(storage.bucket).remove([normalized]);
   if (error) throw error;
 }
@@ -582,7 +589,7 @@ export async function deletePublicAsset(path) {
 export async function signedDocumentUrl(path) {
   const storage = client();
   await ensurePrivateBucket(storage);
-  if (!path || !path.startsWith("customers/")) {
+  if (!validObjectPath(path, "customers/")) {
     const error = new Error("Object path dokumen tidak valid.");
     error.statusCode = 404;
     throw error;
@@ -602,7 +609,7 @@ export async function signedPaymentProofUrl({ token, path }) {
   const normalizedPath = String(path || "");
   const tokenHash = crypto.createHash("sha256").update(String(token)).digest("hex");
   const prefix = `payment-proofs/${tokenHash}/`;
-  if (!normalizedPath.startsWith(prefix)) {
+  if (!validObjectPath(normalizedPath, prefix)) {
     const error = new Error("Object path bukti pembayaran tidak valid.");
     error.statusCode = 404;
     throw error;
@@ -647,7 +654,7 @@ export async function uploadVendorInvitationAsset({ token, file }) {
   const path = `${vendorInvitePrefix(token)}/${crypto.randomUUID()}-${safeFileName(file.name || "asset")}`;
   const { error } = await storage.supabase.storage.from(storage.bucket).upload(
     path,
-    Buffer.from(await file.arrayBuffer()),
+    await validateAndScanMedia(file, mimeType, size, MAX_VENDOR_ASSET_BYTES),
     { contentType: mimeType, cacheControl: "0", upsert: false },
   );
   if (error) {
@@ -661,7 +668,7 @@ export async function uploadVendorInvitationAsset({ token, file }) {
 export async function signedVendorInvitationAssetUrl({ token, path }) {
   const normalizedPath = String(path || "");
   const prefix = vendorInvitePrefix(token);
-  if (!normalizedPath.startsWith(`${prefix}/`)) {
+  if (!validObjectPath(normalizedPath, `${prefix}/`)) {
     const error = new Error("Object path vendor tidak valid.");
     error.statusCode = 404;
     throw error;
@@ -682,7 +689,7 @@ export async function signedVendorInvitationAssetUrl({ token, path }) {
 export async function promoteVendorInvitationAsset({ token, path, vendorId, catalogItemId }) {
   const normalizedPath = String(path || "");
   const prefix = vendorInvitePrefix(token);
-  if (!normalizedPath.startsWith(`${prefix}/`)) {
+  if (!validObjectPath(normalizedPath, `${prefix}/`)) {
     const error = new Error("Object path vendor tidak valid.");
     error.statusCode = 404;
     throw error;
@@ -700,8 +707,9 @@ export async function promoteVendorInvitationAsset({ token, path, vendorId, cata
   const publicStorage = publicAssetStorage();
   const originalName = safeFileName(normalizedPath.split("/").pop() || "asset");
   const objectPath = `vendor-catalog/vendor-${Number(vendorId)}/item-${Number(catalogItemId)}/${crypto.randomUUID()}-${originalName}`;
-  const bytes = Buffer.from(await downloaded.data.arrayBuffer());
-  const contentType = downloaded.data.type || "application/octet-stream";
+  const contentType = String(downloaded.data.type || "").toLowerCase();
+  const bytes = await validateAndScanMedia({ name: originalName, arrayBuffer: () => downloaded.data.arrayBuffer() },
+    contentType, downloaded.data.size, MAX_VENDOR_ASSET_BYTES);
   const uploaded = await publicStorage.supabase.storage.from(publicStorage.bucket).upload(
     objectPath,
     bytes,
@@ -1305,8 +1313,8 @@ function mergeVisionAndTesseract(vision, tesseract) {
 }
 
 export async function ocrKtp(file) {
-  const { mimeType } = validateDocumentFile(file, { ocr: true });
-  const imageBuffer = Buffer.from(await file.arrayBuffer());
+  const { mimeType, size } = validateDocumentFile(file, { ocr: true });
+  const imageBuffer = await validatedDocumentBytes(file, mimeType, size);
 
   const vision = await ocrKtpWithVision({ imageBuffer, mimeType });
 
@@ -1406,7 +1414,7 @@ export async function uploadAiChatDocument({ file }) {
   const path = `ai-chat-documents/${new Date().toISOString().slice(0, 10)}/${crypto.randomUUID()}-${safeFileName(file.name || `document.${extensionForMime(mimeType)}`)}`;
   const { error } = await storage.supabase.storage.from(storage.bucket).upload(
     path,
-    Buffer.from(await file.arrayBuffer()),
+    await validatedDocumentBytes(file, mimeType, size),
     { contentType: mimeType, cacheControl: "0", upsert: false },
   );
   if (error) {
@@ -1424,7 +1432,7 @@ export async function uploadVendorCatalogImage({ vendorId, catalogItemId, file }
   if (!Number.isFinite(size)||size<=0||size>MAX_FILE_BYTES) { const e=new Error("Ukuran gambar vendor maksimal 5 MB."); e.statusCode=413; throw e; }
   const storage=publicAssetStorage();
   const path=`vendor-catalog/vendor-${Number(vendorId)}/item-${Number(catalogItemId)}/${crypto.randomUUID()}-${safeFileName(file.name||"image")}`;
-  const result=await storage.supabase.storage.from(storage.bucket).upload(path,Buffer.from(await file.arrayBuffer()),{contentType:mimeType,cacheControl:"3600",upsert:false});
+  const result=await storage.supabase.storage.from(storage.bucket).upload(path,await validateAndScanMedia(file, mimeType, size, MAX_FILE_BYTES),{contentType:mimeType,cacheControl:"3600",upsert:false});
   if(result.error){const e=new Error("Upload gambar vendor gagal.");e.statusCode=502;throw e;}
   const publicData=storage.supabase.storage.from(storage.bucket).getPublicUrl(path);
   return {path,url:publicData.data?.publicUrl??null,fileName:safeFileName(file.name),mimeType,size};
@@ -1437,7 +1445,7 @@ export async function uploadVendorCatalogAsset({ vendorId, catalogItemId, file }
   if (!Number.isFinite(size)||size<=0||size>MAX_VENDOR_ASSET_BYTES) { const e=new Error("Ukuran media vendor maksimal 50 MB."); e.statusCode=413; throw e; }
   const storage=publicAssetStorage();
   const path=`vendor-catalog/vendor-${Number(vendorId)}/item-${Number(catalogItemId)}/${crypto.randomUUID()}-${safeFileName(file.name||"asset")}`;
-  const result=await storage.supabase.storage.from(storage.bucket).upload(path,Buffer.from(await file.arrayBuffer()),{contentType:mimeType,cacheControl:"3600",upsert:false});
+  const result=await storage.supabase.storage.from(storage.bucket).upload(path,await validateAndScanMedia(file, mimeType, size, MAX_VENDOR_ASSET_BYTES),{contentType:mimeType,cacheControl:"3600",upsert:false});
   if(result.error){const e=new Error("Upload media vendor gagal.");e.statusCode=502;throw e;}
   const publicData=storage.supabase.storage.from(storage.bucket).getPublicUrl(path);
   return {objectPath:path,url:publicData.data?.publicUrl??null,fileName:safeFileName(file.name),mimeType,sizeBytes:size};
