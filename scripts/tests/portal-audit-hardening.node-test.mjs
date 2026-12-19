@@ -522,3 +522,11 @@ test("CP-010 rejects invalid document sizes before reading or scanning bytes", a
   }
   assert.equal(reads, 0);
 });
+
+test("CP-010 failed OTP delivery retains the latest expired challenge for both channels", () => {
+  const source = readFileSync(new URL("../../server/auth-providers.mjs", import.meta.url), "utf8");
+  for (const table of ["portal_email_otp_codes", "wa_otp_codes"]) {
+    assert.equal(source.split("update public." + table + " set expires_at = now() where id = $1 and verified = false").length - 1, 2);
+    assert.ok(!source.includes("delete from public." + table + " where id = $1"));
+  }
+});
