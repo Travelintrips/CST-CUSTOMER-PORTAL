@@ -249,13 +249,24 @@ describe("production runtime availability lifecycle", () => {
   });
 
 
-  it("bounds in-memory authentication rate limiter state", () => {
+  it("bounds distributed authentication rate limiter state and does not fall back to local buckets", () => {
     const auth = readFileSync(join(process.cwd(), "server/auth-providers.mjs"), "utf8");
+    const limiter = readFileSync(join(process.cwd(), "server/distributed-rate-limit.mjs"), "utf8");
+    const migration = readFileSync(
+      join(process.cwd(), "supabase/migrations/20261219190000_portal_distributed_rate_limit.sql"),
+      "utf8",
+    );
 
-    expect(auth).toContain("function pruneExpiredRateBuckets");
-    expect(auth).toContain("rateBuckets.size > 10000");
-    expect(auth).toContain("rateLimitOperations % 250 === 0");
-    expect(auth).toContain("rateBuckets.delete(oldestKey)");
+    expect(auth).toContain("createDistributedRateLimiter({ query })");
+    expect(auth).toContain("await consumeRateLimit(key, max, windowMs)");
+    expect(auth).not.toContain("rateBuckets");
+    expect(limiter).toContain("RATE_LIMIT_SLOTS = 65536");
+    expect(limiter).toContain("on conflict (scope, slot) do update");
+    expect(limiter).toContain("bucket.attempts < $3::integer");
+    expect(limiter).toContain("RATE_LIMIT_UNAVAILABLE");
+    expect(migration).toContain("slot between 0 and 65535");
+    expect(migration).toContain("primary key (scope, slot)");
+    expect(migration).toContain("enable row level security");
   });
 
 
