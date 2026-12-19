@@ -229,3 +229,97 @@ test("OTP lookup and consume guard prohibit fallback to earlier challenges", () 
     assert.ok(section.includes("otp.verified = false and otp.expires_at > now() and otp.attempts < 5"));
   }
 });
+
+import { EventEmitter } from "node:events";
+import { crc32, deflateSync } from "node:zlib";
+import { validDocumentName, validDocumentEnvelope, validateAndScanDocument } from "../../server/document-upload-security.mjs";
+
+function pngChunk(type, data) {
+  const body = Buffer.concat([Buffer.from(type), data]);
+  const size = Buffer.alloc(4), crc = Buffer.alloc(4);
+  size.writeUInt32BE(data.length); crc.writeUInt32BE(crc32(body));
+  return Buffer.concat([size, body, crc]);
+}
+const pngFixture = Buffer.concat([
+  Buffer.from([137,80,78,71,13,10,26,10]),
+  pngChunk("IHDR", Buffer.from([0,0,0,1,0,0,0,1,8,0,0,0,0])),
+  pngChunk("IDAT", deflateSync(Buffer.from([0,128]))),
+  pngChunk("IEND", Buffer.alloc(0)),
+]);
+
+test("document names must agree with MIME and cannot contain path separators", () => {
+  assert.equal(validDocumentName("KTP.JPEG", "image/jpeg"), true);
+  assert.equal(validDocumentName("invoice.pdf", "application/pdf"), true);
+  for (const name of ["../invoice.pdf", "x\\invoice.pdf", "invoice.pdf.exe", "invoice\n.pdf", "invoice.png", ""]) {
+    assert.equal(validDocumentName(name, "application/pdf"), false, name);
+  }
+});
+
+test("document structural envelopes reject truncated, malformed and appended data", () => {
+  assert.equal(validDocumentEnvelope(pngFixture, "image/png"), true);
+  assert.equal(validDocumentEnvelope(pngFixture.subarray(0, -1), "image/png"), false);
+  const broken = Buffer.from(pngFixture);
+  broken[20] ^= 1;
+  assert.equal(validDocumentEnvelope(broken, "image/png"), false);
+  assert.equal(validDocumentEnvelope(Buffer.concat([pngFixture, Buffer.from("extra")]), "image/png"), false);
+  assert.equal(validDocumentEnvelope(Buffer.from([255,216,255]), "image/jpeg"), false);
+  assert.equal(validDocumentEnvelope(Buffer.from("%PDF-1.7\n"), "application/pdf"), false);
+  const prefix = "%PDF-1.7\n";
+  const pdf = Buffer.from(prefix + "xref\n0 1\n0000000000 65535 f\ntrailer\n<< /Size 1 >>\nstartxref\n" + prefix.length + "\n%%EOF\n");
+  assert.equal(validDocumentEnvelope(pdf, "application/pdf"), true);
+  assert.equal(validDocumentEnvelope(Buffer.concat([pdf, Buffer.from("extra")]), "application/pdf"), false);
+});
+
+test("document scan gates exact bytes and fails closed on unavailable or non-clean scanner", async () => {
+  let reply = "stream: OK\0";
+  let received = 0;
+  function connect() {
+    const socket = new EventEmitter();
+    const chunks = [];
+    socket.destroy = () => {};
+    socket.write = (data, done) => {
+      chunks.push(Buffer.from(data));
+      if (done) {
+        done();
+        received++;
+        const bytes = Buffer.concat(chunks);
+        assert.equal(bytes.subarray(0, 10).toString(), "zINSTREAM\0");
+        assert.equal(bytes.readUInt32BE(10), pngFixture.length);
+        assert.deepEqual(bytes.subarray(14, 14 + pngFixture.length), pngFixture);
+        assert.equal(bytes.readUInt32BE(14 + pngFixture.length), 0);
+        assert.equal(bytes.length, 18 + pngFixture.length);
+        if (reply !== null) queueMicrotask(() => {
+          socket.emit("data", Buffer.from(reply));
+          socket.emit("end");
+        });
+      }
+      return true;
+    };
+    queueMicrotask(() => socket.emit("connect"));
+    return socket;
+  }
+  const file = new File([pngFixture], "fixture.png", { type: "image/png" });
+  const socketPath = "/fixture/clamd.sock";
+  const scan = () => validateAndScanDocument(file, file.type, file.size, { socketPath, timeoutMs: 30, connect });
+  assert.deepEqual(await scan(), pngFixture);
+  reply = "stream: Synthetic-Fixture FOUND\0";
+  await assert.rejects(scan(), { code: "DOCUMENT_MALWARE_DETECTED", statusCode: 422 });
+  for (reply of ["stream: unavailable ERROR\0", "stream: OK", "stream: OK\0extra", null]) {
+    await assert.rejects(scan(), { code: "DOCUMENT_SCAN_UNAVAILABLE", statusCode: 503 });
+  }
+  assert.equal(received, 6);
+  await assert.rejects(validateAndScanDocument(file, file.type, file.size, { socketPath: "", connect }), { code: "DOCUMENT_SCAN_UNAVAILABLE" });
+  await assert.rejects(validateAndScanDocument(file, file.type, file.size + 1, { socketPath, connect }), { code: "DOCUMENT_INVALID_STRUCTURE" });
+  assert.equal(received, 6);
+});
+
+test("private document upload and OCR use a shared mandatory scan gate", () => {
+  const storage = readFileSync(new URL("../../server/storage.mjs", import.meta.url), "utf8");
+  for (const name of ["uploadOrderDocument", "uploadDocument", "uploadVendorFeaturedPaymentProof", "uploadMarketplacePod",
+    "uploadTruckingPaymentProof", "uploadTruckingPod", "uploadMarketplacePaymentProof", "uploadPaymentProof",
+    "ocrKtp", "uploadAiChatDocument"]) {
+    const section = storage.split("export async function " + name + "(")[1].split("export async function ")[0];
+    assert.ok(section.includes("await validatedDocumentBytes(file, mimeType, size)"), name);
+  }
+  assert.ok(storage.includes("return validateAndScanDocument(file, mimeType, size);"));
+});
