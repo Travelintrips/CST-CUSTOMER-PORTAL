@@ -7,8 +7,12 @@ const extensions = {
   "image/jpeg": new Set(["jpg", "jpeg"]),
   "image/png": new Set(["png"]),
   "application/pdf": new Set(["pdf"]),
+  "image/webp": new Set(["webp"]),
+  "video/mp4": new Set(["mp4", "m4v"]),
+  "video/quicktime": new Set(["mov"]),
 };
 const MAX_BYTES = 5 * 1024 * 1024;
+const MAX_MEDIA_BYTES = 50 * 1024 * 1024;
 const MAX_SCANS = 4;
 let activeScans = 0;
 
@@ -21,13 +25,13 @@ export function validDocumentName(name, mimeType) {
   const normalized = name.normalize("NFKC");
   if (!normalized || normalized.length > 255 || /[/\\\x00-\x1f\x7f]/.test(normalized)) return false;
   const extension = normalized.match(/\.([a-z0-9]+)$/i)?.[1].toLowerCase();
-  return Boolean(extensions[mimeType]?.has(extension));
+  return Object.hasOwn(extensions, mimeType) && extensions[mimeType].has(extension);
 }
 
 // Envelope checks detect truncation and malformed boundaries. These are not a
 // substitute for a complete decoder or a malware scanner.
-export function validDocumentEnvelope(b, mimeType) {
-  if (!Buffer.isBuffer(b) || b.length > MAX_BYTES || !matchesDocumentSignature(b, mimeType)) return false;
+export function validDocumentEnvelope(b, mimeType, maxBytes = MAX_BYTES) {
+  if (!Buffer.isBuffer(b) || b.length > maxBytes || !matchesDocumentSignature(b, mimeType)) return false;
   if (mimeType === "image/jpeg") {
     return b.length >= 12 && b[b.length - 2] === 0xff && b[b.length - 1] === 0xd9;
   }
@@ -73,8 +77,9 @@ export async function scanDocumentBytes(bytes, {
   socketPath = process.env.PORTAL_CLAMD_SOCKET,
   timeoutMs = 15000,
   connect = createConnection,
+  maxBytes = MAX_BYTES,
 } = {}) {
-  if (!Buffer.isBuffer(bytes) || !bytes.length || bytes.length > MAX_BYTES ||
+  if (!Buffer.isBuffer(bytes) || !bytes.length || bytes.length > maxBytes || maxBytes > MAX_MEDIA_BYTES ||
       typeof socketPath !== "string" || !isAbsolute(socketPath) ||
       activeScans >= MAX_SCANS) throw unavailable();
   activeScans++;
@@ -134,4 +139,91 @@ export async function validateAndScanDocument(file, mimeType, size, scanOptions)
   }
   await scanDocumentBytes(bytes, scanOptions);
   return bytes;
+}
+
+// Storage keys created by the portal contain only ASCII safe segments.
+// Never normalize a suspicious key into a different object's key.
+export function validObjectPath(path, prefix = "") {
+  if (typeof path !== "string" || !path || path.length > 1024) return false;
+  if (prefix && (!prefix.endsWith("/") || !path.startsWith(prefix) || path.length <= prefix.length)) return false;
+  return path.split("/").every(segment =>
+    segment.length > 0 && !/[^A-Za-z0-9._-]/.test(segment) && segment !== "." && segment !== ".."
+  );
+}
+
+export function validMediaEnvelope(bytes, mimeType, maxBytes = MAX_MEDIA_BYTES) {
+  if (!Buffer.isBuffer(bytes) || !bytes.length || bytes.length > maxBytes) return false;
+  if (["image/jpeg", "image/png", "application/pdf"].includes(mimeType)) {
+    return validDocumentEnvelope(bytes, mimeType, maxBytes);
+  }
+  if (mimeType === "image/webp") {
+    if (bytes.length < 20 || bytes.toString("latin1", 0, 4) !== "RIFF" ||
+        bytes.toString("latin1", 8, 12) !== "WEBP" ||
+        bytes.readUInt32LE(4) !== bytes.length - 8) return false;
+    let offset = 12, image = false, first = true;
+    while (offset + 8 <= bytes.length) {
+      const type = bytes.toString("latin1", offset, offset + 4);
+      const length = bytes.readUInt32LE(offset + 4);
+      const next = offset + 8 + length + (length % 2);
+      if (next > bytes.length) return false;
+      if (first && !["VP8 ", "VP8L", "VP8X"].includes(type)) return false;
+      first = false;
+      if ((type === "VP8 " || type === "VP8L" || type === "ANMF") && length > 0) image = true;
+      offset = next;
+    }
+    return image && offset === bytes.length;
+  }
+  if (mimeType === "video/mp4" || mimeType === "video/quicktime") {
+    // Require an ISO BMFF/QuickTime file-type box and bounded top-level boxes.
+    // This is only a structural envelope, not a codec decoder.
+    let offset = 0, first = true, moov = false, mdat = false;
+    while (offset + 8 <= bytes.length) {
+      let size = bytes.readUInt32BE(offset), header = 8;
+      const type = bytes.toString("latin1", offset + 4, offset + 8);
+      if (size === 1) {
+        if (offset + 16 > bytes.length) return false;
+        const extended = bytes.readBigUInt64BE(offset + 8);
+        if (extended > BigInt(bytes.length - offset)) return false;
+        size = Number(extended); header = 16;
+      } else if (size === 0) size = bytes.length - offset;
+      if (size < header || offset + size > bytes.length) return false;
+      if (first) {
+        if (type !== "ftyp" || size < header + 8) return false;
+        const majorBrand = bytes.toString("latin1", offset + header, offset + header + 4);
+        if ((mimeType === "video/quicktime") !== (majorBrand === "qt  ")) return false;
+      }
+      first = false;
+      if (type === "moov" && size > header) moov = true;
+      if (type === "mdat" && size > header) mdat = true;
+      offset += size;
+    }
+    return moov && mdat && offset === bytes.length;
+  }
+  return false;
+}
+
+export async function validateAndScanMedia(file, mimeType, size, maxBytes = MAX_MEDIA_BYTES, scanOptions) {
+  if (!Number.isSafeInteger(size) || size <= 0 || size > maxBytes || maxBytes > MAX_MEDIA_BYTES) {
+    throw failure(413, "MEDIA_INVALID_SIZE", "Ukuran media tidak sesuai batas unggahan.");
+  }
+  if (!validDocumentName(file.name, mimeType)) {
+    throw failure(415, "MEDIA_INVALID_NAME", "Nama atau ekstensi media tidak sesuai format.");
+  }
+  const bytes = Buffer.from(await file.arrayBuffer());
+  if (bytes.length !== size || !validMediaEnvelope(bytes, mimeType, maxBytes)) {
+    throw failure(415, "MEDIA_INVALID_STRUCTURE", "Isi atau struktur media tidak sesuai format.");
+  }
+  await scanDocumentBytes(bytes, { ...scanOptions, maxBytes, timeoutMs: scanOptions?.timeoutMs ?? 30000 });
+  return bytes;
+}
+
+export function validCustomerDocumentPath(path, { customerId, companyIds = [], allowCompanyShared = false } = {}) {
+  if (!validObjectPath(path, "customers/") || !Number.isSafeInteger(customerId) || customerId <= 0) return false;
+  const [kind, owner, scope, folder, ...rest] = path.split("/");
+  if (kind !== "customers" || folder !== "documents" || !rest.length ||
+      !/^[1-9]\d*$/.test(owner) || !Number.isSafeInteger(Number(owner))) return false;
+  if (scope === "unassigned") return Number(owner) === customerId;
+  const company = /^company-([1-9]\d*)$/.exec(scope);
+  if (!company || !Number.isSafeInteger(Number(company[1])) || !companyIds.includes(Number(company[1]))) return false;
+  return Number(owner) === customerId || allowCompanyShared;
 }
