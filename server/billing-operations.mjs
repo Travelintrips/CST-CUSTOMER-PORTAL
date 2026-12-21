@@ -80,7 +80,7 @@ function mapPayment(row) {
     refDocNumber: row.ref_doc_number,
     amount: Number(row.amount ?? 0),
     status: row.status,
-    refundStatus: row.refund_amount != null ? "refunded" : null,
+    refundStatus: Number(row.refund_amount ?? 0)>0 ? (Number(row.refund_amount)===Number(row.amount)?"refunded":"partially_refunded") : null,
     refundedAmount: row.refund_amount == null ? 0 : Number(row.refund_amount),
     provider: row.provider,
     providerOrderId: row.provider_order_id ?? null,
@@ -110,7 +110,9 @@ function mapInvoice(row) {
     grandTotal: Number(row.grand_total ?? 0),
     totalAmount: Number(row.total_amount ?? 0),
     amountPaid: Number(row.amount_paid ?? 0),
-    outstanding: Math.max(0, Number(row.grand_total ?? 0) - Number(row.amount_paid ?? 0)),
+    creditNoteAmount: Number(row.credit_amount ?? 0),
+    netInvoiceAmount: Number(row.grand_total ?? 0)-Number(row.credit_amount ?? 0),
+    outstanding: Math.max(0, Number(row.grand_total ?? 0) - Number(row.credit_amount ?? 0) - Number(row.amount_paid ?? 0)),
     status: invoiceStatus(row),
     paymentStatus: row.payment_status,
     invoiceStatus: row.invoice_status,
@@ -214,6 +216,17 @@ const INVOICE_COLUMNS = `
   proof_url, payment_proof_token, proof_uploaded_at, proof_remarks
 `;
 
+async function attachCreditNotes(db,rows) {
+  if(!rows.length||!(await db("select to_regclass('public.customer_portal_credit_notes') is not null as installed")).rows[0].installed)return rows;
+  const c=await db("select sales_document_id,company_id,sum(amount) amount from public.customer_portal_credit_notes where sales_document_id=any($1::int[]) group by sales_document_id,company_id",[rows.map(r=>r.id)]);
+  for(const r of rows){
+    const n=c.rows.filter(x=>x.sales_document_id===r.id);
+    if(n.some(x=>x.company_id!==r.company_id)||n.length>1||Number(n[0]?.amount??0)>Number(r.grand_total)||Number(n[0]?.amount??0)<0)fail(409,"Credit note perlu rekonsiliasi.");
+    r.credit_amount=n[0]?.amount??0;
+  }
+  return rows;
+}
+
 async function loadInvoice(id, user, { db = query, admin = false, forUpdate = false } = {}) {
   const documentId = integer(id, "Invoice");
   if (admin) {
@@ -225,7 +238,7 @@ async function loadInvoice(id, user, { db = query, admin = false, forUpdate = fa
       [documentId],
     );
     if (!result.rows[0]) fail(404, "Invoice tidak ditemukan.");
-    return result.rows[0];
+    return (await attachCreditNotes(db,result.rows))[0];
   }
 
   const companyIds = await accessibleCompanyIds(user, db);
@@ -239,7 +252,7 @@ async function loadInvoice(id, user, { db = query, admin = false, forUpdate = fa
     [user.id, companyIds, documentId],
   );
   if (!result.rows[0]) fail(404, "Invoice tidak ditemukan.");
-  return result.rows[0];
+  return (await attachCreditNotes(db,result.rows))[0];
 }
 
 async function listInvoices(user, { admin = false } = {}) {
@@ -251,7 +264,7 @@ async function listInvoices(user, { admin = false } = {}) {
         order by created_at desc
         limit 500`,
     );
-    return result.rows.map(mapInvoice);
+    return (await attachCreditNotes(query,result.rows)).map(mapInvoice);
   }
 
   const companyIds = await accessibleCompanyIds(user);
@@ -264,7 +277,7 @@ async function listInvoices(user, { admin = false } = {}) {
       limit 100`,
     [user.id, companyIds],
   );
-  return result.rows.map(mapInvoice);
+  return (await attachCreditNotes(query,result.rows)).map(mapInvoice);
 }
 
 
@@ -278,6 +291,13 @@ async function rejectRefundedReplay(db,paymentId) {
   const r=await db("select payment_id from public.customer_portal_payment_refunds where payment_id=$1",[paymentId]);
   if(r.rows.length) fail(409,"Pembayaran sudah dikembalikan melalui Finance; gunakan pembayaran baru.");
 }
+async function withCreditTotals(db,invoiceId,companyId,totals){
+  if((await db("select to_regclass('public.customer_portal_credit_notes') is not null as installed")).rows[0].installed){
+    const c=(await db("select coalesce(sum(amount),0) credit_notes,count(*) filter(where company_id is distinct from $2 or amount<=0 or journal_entry_id is null) bad from public.customer_portal_credit_notes where sales_document_id=$1",[invoiceId,companyId])).rows[0];
+    totals.credit_notes=c.credit_notes;totals.invalid_amounts=String(Number(totals.invalid_amounts)+Number(c.bad));
+  }
+  return totals;
+}
 async function loadPaymentTotals(db, invoiceId, companyId) {
   const installed=await hasRefundLedger(db);
   if(!installed){
@@ -289,19 +309,19 @@ async function loadPaymentTotals(db, invoiceId, companyId) {
                 or company_id is distinct from $2)) as invalid_amounts
        from public.payments where ref_kind = 'sales' and ref_id = $1`,
       [invoiceId,companyId]);
-    return legacy.rows[0];
+    return await withCreditTotals(db,invoiceId,companyId,legacy.rows[0]);
   }
   const result=await db(
-    `select coalesce(sum(p.amount) filter (where p.status = 'paid'), 0) - coalesce(sum(r.amount),0) as paid,
+    `select coalesce(sum(p.amount) filter (where p.status = 'paid'), 0) - coalesce(sum(r.refunded),0) as paid,
             coalesce(sum(p.amount) filter (where p.status = 'pending'), 0) as reserved,
             count(*) filter (where (p.status in ('paid', 'pending') and
               (p.amount is null or p.amount <= 0 or p.amount <> trunc(p.amount::numeric, 2)
                 or p.company_id is distinct from $2))
-              or (r.payment_id is not null and (r.company_id is distinct from $2 or r.sales_document_id is distinct from $1 or p.status<>'paid' or r.amount<>p.amount or r.journal_entry_id is null))) as invalid_amounts
+              or (r.refunded>0 and (r.bad>0 or p.status<>'paid' or r.refunded>p.amount))) as invalid_amounts
        from public.payments p
-       left join public.customer_portal_payment_refunds r on r.payment_id=p.id
+       left join lateral (select coalesce(sum(x.amount),0) refunded,count(*) filter(where x.company_id is distinct from $2 or x.sales_document_id is distinct from $1 or x.amount<=0 or x.journal_entry_id is null) bad from public.customer_portal_payment_refunds x where x.payment_id=p.id) r on true
       where p.ref_kind = 'sales' and p.ref_id = $1`,[invoiceId,companyId]);
-  return result.rows[0];
+  return await withCreditTotals(db,invoiceId,companyId,result.rows[0]);
 }
 
 async function paymentsForInvoice(id, companyId, db = query) {
@@ -312,7 +332,7 @@ async function paymentsForInvoice(id, companyId, db = query) {
             p.payment_url,p.expired_at,p.paid_at,p.created_at,p.updated_at
             ${installed?",r.amount as refund_amount":""}
        from public.payments p
-       ${installed?"left join public.customer_portal_payment_refunds r on r.payment_id=p.id and r.company_id=p.company_id and r.sales_document_id=p.ref_id":""}
+       ${installed?"left join lateral (select sum(x.amount) amount from public.customer_portal_payment_refunds x where x.payment_id=p.id and x.company_id=p.company_id and x.sales_document_id=p.ref_id) r on true":""}
       where p.ref_kind='sales' and p.ref_id=$1 and p.company_id is not distinct from $2
       order by p.created_at desc,p.id desc`,[id,companyId]);
   return result.rows.map(mapPayment);
@@ -530,6 +550,43 @@ export async function handleAdminInvoices({ request, response, user, sendJson, s
   sendJson(response, 200, result);
 }
 
+// CP-019D: emit the canonical outbox event in the same paid/AR transaction.
+// Default legacy path unchanged; central mode is source-only and fail-closed.
+async function manualFinanceEvent(db,invoice,payment,replay){
+  if(process.env.CUSTOMER_PORTAL_FINANCE_MODE!=="central")return null;
+  if(!["development","test"].includes(process.env.APP_ENV)||process.env.NODE_ENV==="production"||process.env.REPLIT_DEPLOYMENT||
+      invoice.company_id!==1||!isPortalManualPayment(payment)||payment.payment_method!=="portal_manual"||
+      !/^[A-Za-z0-9_-]{8,160}$/.test(payment.provider_merchant_trade_no))fail(409,"Jalur manual Finance belum terverifikasi.");
+  const corr="customer_portal:payment:"+payment.id+":payment_confirmed";
+  try{
+    if(replay){
+      const r=await db(`select id from public.customer_payment_finance_events where source_project='customer_portal'
+        and source_payment_id=$1 and event_type='payment_confirmed' and correlation_id=$2 and company_id=1
+        and sales_document_id=$3 and amount=$4 and currency='IDR' and payment_method='portal_manual'
+        and payment_provider='portal_manual' and provider_reference=$5`,[payment.id,corr,invoice.id,payment.amount,payment.provider_merchant_trade_no]);
+      if(r.rows.length!==1)fail(409,"Event pembayaran historis perlu rekonsiliasi.");
+      return r.rows[0].id;
+    }
+    const result=await db(`insert into public.customer_payment_finance_events
+      (source_project,source_payment_id,event_type,correlation_id,company_id,customer_id,sales_document_id,
+       amount,currency,payment_method,payment_provider,provider_reference,paid_at,confirmed_at,schema_version,
+       product_scope,service_scope,tax_rule_id,tax_rate,tax_amount,tax_treatment)
+      select 'customer_portal',p.id,'payment_confirmed',$2,1,sd.customer_id,sd.id,p.amount,'IDR','portal_manual','portal_manual',
+       p.provider_merchant_trade_no,p.paid_at,now(),1,sd.product_scope,
+       (select min(l.service_scope::text) from public.sales_document_lines l where l.document_id=sd.id),
+       sd.tax_rate_id,tr.tax_rate,sd.tax_amount,sd.tax_treatment
+      from public.payments p join public.sales_documents sd on p.ref_kind='sales' and sd.id=p.ref_id and sd.company_id=p.company_id
+      join public.tax_rules tr on tr.id=sd.tax_rate_id and tr.company_id=1
+      where p.id=$1 and p.company_id=1 and p.status='paid' and p.paid_at is not null and p.payment_method='portal_manual'
+        and sd.tax_treatment='exclusive' and sd.tax_amount>=0 and tr.tax_rate>=0
+        and (sd.product_scope='goods' or (sd.product_scope='jasa' and
+          (select count(distinct l.service_scope) from public.sales_document_lines l where l.document_id=sd.id)=1))
+      on conflict(source_project,source_payment_id,event_type) do nothing returning id`,[payment.id,corr]);
+    if(result.rows.length!==1)fail(409,"Konfigurasi atau identitas event Finance tidak valid.");
+    return result.rows[0].id;
+  }catch(e){if(e.statusCode)throw e;fail(409,"Event Finance tidak dapat dicatat; pembayaran tidak dikonfirmasi.");}
+}
+
 export async function handleAdminPayments({ request, response, user, sendJson, sendError, paymentId = null }) {
   if (request.method === "GET" && paymentId == null) {
     const installed=await hasRefundLedger(query);
@@ -541,7 +598,7 @@ export async function handleAdminPayments({ request, response, user, sendJson, s
               s.id is null as reconciliation_required
               ${installed?",r.amount as refund_amount":""}
          from public.payments p
-         ${installed?"left join public.customer_portal_payment_refunds r on r.payment_id=p.id and r.company_id=p.company_id and r.sales_document_id=p.ref_id":""}
+         ${installed?"left join lateral (select sum(x.amount) amount from public.customer_portal_payment_refunds x where x.payment_id=p.id and x.company_id=p.company_id and x.sales_document_id=p.ref_id) r on true":""}
          left join public.sales_documents s on s.id = p.ref_id and p.ref_kind = 'sales'
            and s.company_id is not distinct from p.company_id
         where p.ref_kind = 'sales'
@@ -583,6 +640,7 @@ export async function handleAdminPayments({ request, response, user, sendJson, s
       if (nextStatus === "paid") {
         await rejectRefundedReplay(db,payment.id);
         invoiceBalance(invoice, await loadPaymentTotals(db, invoice.id, invoice.company_id));
+        await manualFinanceEvent(db,invoice,payment,true);
       }
       return { payment: mapPayment(payment), invoice: null, replayed: true };
     }
@@ -624,8 +682,9 @@ export async function handleAdminPayments({ request, response, user, sendJson, s
           returning ${INVOICE_COLUMNS}`,
         [invoice.id, amount, confirmation.status],
       );
-      updatedInvoice = updated.rows[0];
+      updatedInvoice = (await attachCreditNotes(db,updated.rows))[0];
       if (!updatedInvoice) fail(409, "Invoice tidak dapat diperbarui.");
+      await manualFinanceEvent(db,updatedInvoice,payment,false);
     }
     const amountPaid = Number(updatedInvoice.amount_paid ?? 0);
     await writeBillingActivity(db, {
@@ -675,7 +734,7 @@ export async function handleCustomerPayments({ request, response, user, sendJson
             p.payment_url, p.expired_at, p.paid_at, p.created_at, p.updated_at
             ${installed?",r.amount as refund_amount":""}
        from public.payments p
-       ${installed?"left join public.customer_portal_payment_refunds r on r.payment_id=p.id and r.company_id=p.company_id and r.sales_document_id=p.ref_id":""}
+       ${installed?"left join lateral (select sum(x.amount) amount from public.customer_portal_payment_refunds x where x.payment_id=p.id and x.company_id=p.company_id and x.sales_document_id=p.ref_id) r on true":""}
        join public.sales_documents s on s.id = p.ref_id and p.ref_kind = 'sales'
       where s.invoice_status = 'invoiced'
         and p.company_id is not distinct from s.company_id

@@ -12,6 +12,8 @@ interface InvoiceItem {
   invoiceNumber: string;
   amount: number;
   amountPaid?: number;
+  creditNoteAmount?: number;
+  netInvoiceAmount?: number;
   outstanding?: number;
   status: string;
   paymentStatus?: string;
@@ -31,6 +33,9 @@ interface InvoiceDetail extends InvoiceItem {
     amount: number;
     status: string;
     paymentMethod?: string | null;
+    providerMerchantTradeNo?: string | null;
+    refundStatus?: string | null;
+    refundedAmount?: number;
     paidAt?: string | null;
     createdAt: string;
   }>;
@@ -276,6 +281,7 @@ export default function PortalInvoice() {
                 <div>
                   <p className="text-xs text-slate-400">Total invoice</p>
                   <p className="font-semibold text-slate-800">{idr(selected.amount)}</p>
+                  {(selected.creditNoteAmount ?? 0)>0 && <><p className="text-xs text-slate-500">Credit note: −{idr(selected.creditNoteAmount ?? 0)}</p><p className="text-sm font-medium">Total bersih: {idr(selected.netInvoiceAmount ?? selected.amount)}</p></>}
                 </div>
                 <div>
                   <p className="text-xs text-slate-400">Sudah dibayar</p>
@@ -305,7 +311,9 @@ export default function PortalInvoice() {
                         {new Date(payment.createdAt).toLocaleDateString(dateLocale)} · {payment.paymentMethod ?? "Manual"}
                       </span>
                       <span className="font-medium text-slate-700">
-                        {idr(payment.amount)} · {STATUS_LABEL[payment.status] ?? payment.status}
+                        {idr(payment.amount)} · {payment.refundStatus==='refunded'?'Dikembalikan penuh':payment.refundStatus==='partially_refunded'?'Refund parsial':STATUS_LABEL[payment.status] ?? payment.status}
+                        {(payment.refundedAmount??0)>0 && <span className="block text-xs text-slate-500">Refund: {idr(payment.refundedAmount??0)}</span>}
+                        {payment.providerMerchantTradeNo && <span className="block text-xs text-slate-500 break-all">Referensi: {payment.providerMerchantTradeNo}</span>}
                       </span>
                     </div>
                   ))}
