@@ -368,9 +368,11 @@ export async function createMarketplacePaylabsLink({ po, request, requestedMetho
     if (existing?.payment_url && isTrustedPaylabsPaymentUrl(existing.payment_url)) {
       // Never reuse a pending payment link under a different credential environment.
       // Keep the existing transaction intact for reconciliation; do not create a duplicate charge.
-      if (!paymentCredentialsMatch(existing, [credentials], null) ||
-          !monetaryAmountMatches(existing.amount,paymentAmount) || existing.payment_method !== method.code) {
+      if (!paymentCredentialsMatch(existing, [credentials], null)) {
         fail(409, "Tautan pembayaran sebelumnya memerlukan rekonsiliasi. Hubungi admin sebelum mencoba lagi.");
+      }
+      if (!monetaryAmountMatches(existing.amount,paymentAmount) || existing.payment_method !== method.code) {
+        fail(409,"Nominal atau metode berbeda dari transaksi pending. Selesaikan transaksi sebelumnya.");
       }
       await client.query("commit");
       return { reused: true, payment: serializePayment(existing), sandboxMode: credentials.sandboxMode };
