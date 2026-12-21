@@ -1,4 +1,6 @@
 // Exact fixed-point amounts at the billing boundary. Never round a request.
+// Shared payments.amount and sales_documents totals use NUMERIC(14,2).
+const MAX_DB_CENTS = 99999999999999n;
 function billingError(statusCode, message) {
   return Object.assign(new Error(message), { statusCode });
 }
@@ -14,14 +16,14 @@ export function moneyCents(value, { database = false, positive = false } = {}) {
     throw billingError(statusCode, "Nominal pembayaran harus menggunakan maksimal dua angka desimal.");
   }
   const cents = BigInt(match[1]) * 100n + BigInt((match[2] || "").padEnd(2, "0"));
-  if (cents > BigInt(Number.MAX_SAFE_INTEGER) || (positive && cents === 0n)) {
+  if (cents > MAX_DB_CENTS || (positive && cents === 0n)) {
     throw billingError(statusCode, "Nominal pembayaran tidak valid.");
   }
   return cents;
 }
 
 export function centsAsDecimal(cents) {
-  if (typeof cents !== "bigint" || cents < 0n || cents > BigInt(Number.MAX_SAFE_INTEGER)) {
+  if (typeof cents !== "bigint" || cents < 0n || cents > MAX_DB_CENTS) {
     throw billingError(409, "Saldo invoice tidak valid; perlu rekonsiliasi.");
   }
   return (cents / 100n).toString() + "." + (cents % 100n).toString().padStart(2, "0");
@@ -68,4 +70,18 @@ export function validatePaymentReplay(payment, { invoiceId, requestedAmount, req
         moneyCents(payment.amount, { database: true, positive: true }))) {
     throw billingError(409, "Idempotency-Key sudah digunakan untuk detail pembayaran berbeda.");
   }
+}
+
+// The shared provider enum currently contains only paylabs. Distinguish the
+// portal's synthetic manual reservation by its complete persisted provenance,
+// not by the enum or a customer-supplied payment method.
+export function isPortalManualPayment(payment) {
+  const raw = payment?.raw;
+  const key = raw?.idempotencyKey;
+  return payment?.provider === "paylabs" &&
+    raw?.source === "customer_portal" &&
+    typeof key === "string" && key.length >= 8 && key.length <= 160 &&
+    payment.provider_merchant_trade_no === key &&
+    payment.provider_order_id === `portal-${payment.ref_id}-${key}` &&
+    payment.payment_url == null;
 }
