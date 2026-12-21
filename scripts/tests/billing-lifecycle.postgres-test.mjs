@@ -133,6 +133,14 @@ test("CP-011 billing handlers exercise reservation, settlement, replay and rollb
     const key = winner.providerMerchantTradeNo;
     assert.equal((await reserve(key,"60.00")).body.replayed,true);
     assert.equal((await reserve(key,"59.00")).status,409);
+    // CP-019B: a reservation replay cannot acknowledge AR drift.
+    await fixture.query("update public.sales_documents set amount_paid=1 where id=101");
+    assert.equal((await reserve(key,"60.00")).status,409);
+    assert.equal((await balanceAfterReplay()).amount_paid,"1.00");
+    await fixture.query("update public.sales_documents set amount_paid=0 where id=101");
+    async function balanceAfterReplay() {
+      return (await fixture.query("select amount_paid from public.sales_documents where id=101")).rows[0];
+    }
     assert.equal((await reserve("fixture-denied","10.00",{id:43,role:"customer"})).status,404);
     assert.equal((await settle(winner.id)).status,200);
     assert.equal((await settle(winner.id)).body.replayed,true);
@@ -556,6 +564,7 @@ test("CP-011 billing handlers exercise reservation, settlement, replay and rollb
     const paidInvoicePayment=(await fixture.query("select id from public.payments where ref_kind='sales' and ref_id=101 and status='paid' order by id limit 1")).rows[0].id;
     await fixture.query("update public.sales_documents set amount_paid=99 where id=101");
     await assert.rejects(settle(paidInvoicePayment),{statusCode:409});
+    assert.equal((await reserve(key,"60.00")).status,409);
     assert.equal((await fixture.query("select amount_paid from public.sales_documents where id=101")).rows[0].amount_paid,"99.00");
     await fixture.query("update public.sales_documents set amount_paid=100 where id=101");
     assert.equal((await settle(paidInvoicePayment)).body.replayed,true);
@@ -563,6 +572,19 @@ test("CP-011 billing handlers exercise reservation, settlement, replay and rollb
     const reconciled=(await fixture.query(`select s.id,s.amount_paid::numeric=coalesce(sum(p.amount) filter(where p.status='paid' and p.company_id is not distinct from s.company_id),0) as matches
       from public.sales_documents s left join public.payments p on p.ref_kind='sales' and p.ref_id=s.id group by s.id order by s.id`)).rows;
     assert.ok(reconciled.length>=2 && reconciled.every(row=>row.matches));
+    // A payment assigned to the wrong company is visible as an anomaly, but
+    // must never display that other company's invoice metadata as its own.
+    await fixture.query("update public.payments set company_id=7 where id=$1",[gateway]);
+    try {
+      const mismatches = await call(handleAdminPayments,{request:{method:"GET"},user:admin});
+      const mismatch = mismatches.body.items.find(item=>item.id===gateway);
+      assert.equal(mismatch.reconciliationRequired,true);
+      assert.equal(mismatch.invoiceNumber,null);
+      assert.equal(mismatch.customerName,null);
+    } finally {
+      await fixture.query("update public.payments set company_id=8 where id=$1",[gateway]);
+    }
+    console.log("CP-019B AR replay drift and cross-company reconciliation projection PASS");
     console.log("CP-019 exact proof, gateway pending, DP and full payment, duplicate approval, rollback, AR reconciliation PASS");
     }
     console.log("CP-014 password login, rate limit, cookie exchange and verification object boundary PASS");

@@ -378,6 +378,12 @@ export async function handleCustomerInvoices({ request, response, user, sendJson
         requirePaymentCompanyMatch(existing.rows[0], invoice);
         if (!isPortalManualPayment(existing.rows[0])) fail(409, "Idempotency-Key terhubung ke pembayaran gateway; gunakan jalur provider.");
         validatePaymentReplay(existing.rows[0], { invoiceId: invoice.id, requestedAmount: body.amount, requestedMethod });
+        // A replay of an active reservation or paid receipt must not certify
+        // an invoice whose AR ledger has drifted since the original request.
+        // Invoice-first locking is shared with the upstream finance writer.
+        if (["pending", "paid"].includes(existing.rows[0].status)) {
+          invoiceBalance(invoice, await loadPaymentTotals(db, invoice.id, invoice.company_id));
+        }
         return { payment: mapPayment(existing.rows[0]), replayed: true };
       }
 
@@ -505,14 +511,16 @@ export async function handleAdminPayments({ request, response, user, sendJson, s
       `select p.id, p.ref_kind, p.ref_id, p.ref_doc_number, p.amount, p.status, p.provider,
               p.provider_order_id, p.provider_merchant_trade_no, p.payment_method,
               p.payment_url, p.expired_at, p.paid_at, p.created_at, p.updated_at,
-              s.invoice_number, s.customer_name, s.payment_status as document_payment_status
+              s.invoice_number, s.customer_name, s.payment_status as document_payment_status,
+              s.id is null as reconciliation_required
          from public.payments p
          left join public.sales_documents s on s.id = p.ref_id and p.ref_kind = 'sales'
+           and s.company_id is not distinct from p.company_id
         where p.ref_kind = 'sales'
         order by p.created_at desc, p.id desc
         limit 500`,
     );
-    sendJson(response, 200, { items: result.rows.map((row) => ({ ...mapPayment(row), invoiceNumber: row.invoice_number, customerName: row.customer_name, documentPaymentStatus: row.document_payment_status })) });
+    sendJson(response, 200, { items: result.rows.map((row) => ({ ...mapPayment(row), invoiceNumber: row.invoice_number, customerName: row.customer_name, documentPaymentStatus: row.document_payment_status, reconciliationRequired: row.reconciliation_required })) });
     return;
   }
   if (request.method !== "POST" || paymentId == null) {
