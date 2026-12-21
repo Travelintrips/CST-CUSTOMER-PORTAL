@@ -1132,7 +1132,27 @@ async function createGoodsReceipt({ shipmentId, body, request, user, isAdmin }) 
       `select * from public.mkt_po_goods_receipts where shipment_id=$1 and idempotency_key=$2 limit 1`,
       [shipment.id, key],
     )).rows[0];
-    if (existing) return { alreadyProcessed: true, receipt: (await goodsReceipts(shipment.id, user, isAdmin, db)).find((row) => row.id === Number(existing.id)) };
+    if (existing) {
+      const receipt = (await goodsReceipts(shipment.id, user, isAdmin, db)).find((row) => row.id === Number(existing.id));
+      const matches = receipt && receipt.receiptType === receiptType &&
+        receipt.inspectionStatus === text(body.inspectionStatus, receiptType === "rejected" ? "failed" : "passed") &&
+        receipt.notes === text(body.notes) && receipt.items.length === items.length &&
+        items.every(item => receipt.items.some(saved =>
+          saved.shipmentItemId === Number(item.shipmentItemId) &&
+          Number(saved.receivedQty) === decimal(item.receivedQty, "Received qty") &&
+          Number(saved.acceptedQty) === decimal(item.acceptedQty ?? item.receivedQty, "Accepted qty") &&
+          Number(saved.rejectedQty) === decimal(item.rejectedQty ?? 0, "Rejected qty") &&
+          saved.condition === text(item.condition, "GOOD") && saved.notes === text(item.notes)
+        ));
+      if (!matches) fail(409, "Idempotency-Key sudah digunakan untuk penerimaan yang berbeda.");
+      return { alreadyProcessed: true, receipt };
+    }
+    // Serialize receipts across shipments on the same PO before writing any
+    // quantity or evaluating the shared due-date/completion gates.
+    const po = await loadPo(shipment.po_id, user, {client:db,forUpdate:true,isAdmin});
+    if (["completed","closed","cancelled","vendor_rejected"].includes(po.status)) {
+      fail(409,"Purchase Order tidak dapat menerima goods receipt pada status ini.");
+    }
     if (!["arrived", "delivered", "partially_delivered"].includes(shipment.shipment_status)) {
       fail(409, "Goods receipt hanya dapat dibuat setelah shipment tiba.");
     }
