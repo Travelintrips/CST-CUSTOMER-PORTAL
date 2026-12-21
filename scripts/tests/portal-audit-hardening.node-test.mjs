@@ -584,3 +584,24 @@ test("CP-010 OTP issuance and consumption share a transaction-scoped identity lo
     assert.ok(consume.includes("otp.expires_at > clock_timestamp()"));
   }
 });
+
+test("CP-010 service requests hold tenant and parent locks until result commits; checkout imports the pool", () => {
+  const source = readFileSync(new URL("../../server/index.mjs", import.meta.url), "utf8");
+  assert.match(source, /import\s*\{[^}]*\bpool\b[^}]*\}\s*from "\.\/db\.mjs"/);
+  const membership = source.split("async function getAccessibleCompanyIds")[1].split("function portalOwnerPredicate")[0];
+  assert.ok(membership.includes("order by company_id for share"));
+  const owned = source.split("async function getOwnedServiceRequest")[1].split("async function getServiceRequestItems")[0];
+  assert.ok(owned.includes("getAccessibleCompanyIds(user, db, true)"));
+  assert.ok(owned.includes("tenantScopeSql(") && owned.includes("limit 1 for update"));
+  const wrapper = source.split("async function handleCustomerServiceRoutes(")[1].split("async function handleCustomerServiceRoutesInTransaction")[0];
+  assert.ok(wrapper.includes("pool.connect()") && wrapper.includes("begin isolation level read committed"));
+  assert.ok(wrapper.includes('await db(!handled || outcome.status >= 400 ? "rollback" : "commit")'));
+  assert.ok(wrapper.indexOf('await db(!handled') < wrapper.indexOf("sendJson(response"));
+  const routes = source.split("async function handleCustomerServiceRoutesInTransaction")[1].split("const consumePortalRateLimit")[0];
+  assert.ok(!routes.includes("await query("));
+  assert.ok(!routes.includes("sendJson(response"));
+  assert.ok(routes.includes("getOwnedServiceRequest(user, targetRequestId, db)"));
+  assert.ok(routes.includes("getOwnedServiceRequest(user, requestId, db)"));
+  assert.ok(routes.includes("getServiceRequestItems(row.id, db)"));
+  assert.ok(routes.includes("limit 1 for update"));
+});
