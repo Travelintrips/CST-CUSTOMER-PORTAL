@@ -226,7 +226,7 @@ test("OTP lookup and consume guard prohibit fallback to earlier challenges", () 
     assert.ok(section.includes("challenge.verified !== false"));
     assert.ok(section.includes("from public." + table + " newer"));
     assert.ok(section.includes("(newer.created_at, newer.id) > (otp.created_at, otp.id)"));
-    assert.ok(section.includes("otp.verified = false and otp.expires_at > now() and otp.attempts < 5"));
+    assert.ok(section.includes("otp.verified = false and otp.expires_at > clock_timestamp() and otp.attempts < 5"));
   }
 });
 
@@ -560,4 +560,27 @@ test("CP-010 WhatsApp login claims token before identity and trusted-device writ
   assert.ok(login.slice(claim, check).includes("expires_at > clock_timestamp()"));
   assert.ok(login.includes("findUserByPhone(challenge.phone, dbQuery)"));
   assert.ok(login.includes("if (!accountIsUsable(users[0]))"));
+});
+
+test("CP-010 OTP issuance and consumption share a transaction-scoped identity lock", () => {
+  const source = readFileSync(new URL("../../server/auth-providers.mjs", import.meta.url), "utf8");
+  const lock = source.split("async function withOtpIdentityTransaction")[1].split("function oauthError")[0];
+  assert.ok(lock.includes("withTransaction(async (dbQuery)"));
+  assert.ok(lock.includes("set transaction isolation level read committed"));
+  assert.ok(lock.includes("pg_advisory_xact_lock(hashtextextended($1::text, 0))"));
+  assert.ok(lock.indexOf("pg_advisory_xact_lock") < lock.indexOf("return work(dbQuery)"));
+  for (const [channel, identity, request, verify, next] of [
+    ["email", "email", "handleEmailOtpRequest", "handleEmailOtpVerify", "handleWaOtpRequest"],
+    ["wa-login", "phone", "handleWaOtpRequest", "handleWaOtpVerify", "handleWaLogin"],
+  ]) {
+    const issue = source.split("export async function " + request)[1].split("export async function " + verify)[0];
+    const consume = source.split("export async function " + verify)[1].split("export async function " + next)[0];
+    const call = 'withOtpIdentityTransaction("' + channel + '", ' + identity;
+    assert.ok(issue.includes(call) && consume.includes(call));
+    assert.ok(issue.indexOf(call) < issue.indexOf("select count(*)"));
+    assert.ok(issue.indexOf("select count(*)") < issue.indexOf("insert into public."));
+    assert.ok(consume.indexOf(call) < consume.indexOf(" as otp"));
+    assert.ok(issue.includes("clock_timestamp() + interval"));
+    assert.ok(consume.includes("otp.expires_at > clock_timestamp()"));
+  }
 });
