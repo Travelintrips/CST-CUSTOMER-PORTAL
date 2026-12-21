@@ -280,19 +280,27 @@ async function rejectRefundedReplay(db,paymentId) {
 }
 async function loadPaymentTotals(db, invoiceId, companyId) {
   const installed=await hasRefundLedger(db);
-  const result = await db(
-    `select coalesce(sum(p.amount) filter (where p.status = 'paid'), 0)
-             ${installed ? "- coalesce(sum(r.amount),0)" : ""} as paid,
+  if(!installed){
+    const legacy=await db(
+      `select coalesce(sum(amount) filter (where status = 'paid'), 0) as paid,
+            coalesce(sum(amount) filter (where status = 'pending'), 0) as reserved,
+            count(*) filter (where status in ('paid', 'pending') and
+              (amount is null or amount <= 0 or amount <> trunc(amount::numeric, 2)
+                or company_id is distinct from $2)) as invalid_amounts
+       from public.payments where ref_kind = 'sales' and ref_id = $1`,
+      [invoiceId,companyId]);
+    return legacy.rows[0];
+  }
+  const result=await db(
+    `select coalesce(sum(p.amount) filter (where p.status = 'paid'), 0) - coalesce(sum(r.amount),0) as paid,
             coalesce(sum(p.amount) filter (where p.status = 'pending'), 0) as reserved,
             count(*) filter (where (p.status in ('paid', 'pending') and
               (p.amount is null or p.amount <= 0 or p.amount <> trunc(p.amount::numeric, 2)
                 or p.company_id is distinct from $2))
-              ${installed?"or (r.payment_id is not null and (r.company_id is distinct from $2 or r.sales_document_id is distinct from $1 or p.status<>'paid' or r.amount<>p.amount or r.journal_entry_id is null))":""}) as invalid_amounts
+              or (r.payment_id is not null and (r.company_id is distinct from $2 or r.sales_document_id is distinct from $1 or p.status<>'paid' or r.amount<>p.amount or r.journal_entry_id is null))) as invalid_amounts
        from public.payments p
-       ${installed ? "left join public.customer_portal_payment_refunds r on r.payment_id=p.id" : ""}
-      where p.ref_kind = 'sales' and p.ref_id = $1`,
-    [invoiceId, companyId],
-  );
+       left join public.customer_portal_payment_refunds r on r.payment_id=p.id
+      where p.ref_kind = 'sales' and p.ref_id = $1`,[invoiceId,companyId]);
   return result.rows[0];
 }
 
