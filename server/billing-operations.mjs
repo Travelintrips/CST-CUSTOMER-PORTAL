@@ -485,7 +485,7 @@ export async function handleCustomerInvoices({ request, response, user, sendJson
 }
 
 // Independent invoice issuance event: no fabricated payment, no worker.
-async function issuedInvoiceEvent(db,invoice,replay){
+export async function issuedInvoiceEvent(db,invoice,replay){
   if(process.env.CUSTOMER_PORTAL_FINANCE_MODE!=="central")return;
   if(!["development","test"].includes(process.env.APP_ENV)||process.env.NODE_ENV==="production"||process.env.REPLIT_DEPLOYMENT||invoice.company_id!==1)fail(409,"Jalur Finance invoice belum diverifikasi.");
   try {
@@ -582,7 +582,7 @@ export async function handleAdminInvoices({ request, response, user, sendJson, s
 
 // CP-019D: emit the canonical outbox event in the same paid/AR transaction.
 // Default legacy path unchanged; central mode is source-only and fail-closed.
-async function manualFinanceEvent(db,invoice,payment,replay){
+export async function manualFinanceEvent(db,invoice,payment,replay){
   if(process.env.CUSTOMER_PORTAL_FINANCE_MODE!=="central")return null;
   if(!["development","test"].includes(process.env.APP_ENV)||process.env.NODE_ENV==="production"||process.env.REPLIT_DEPLOYMENT||
       invoice.company_id!==1||!isPortalManualPayment(payment)||payment.payment_method!=="portal_manual"||
