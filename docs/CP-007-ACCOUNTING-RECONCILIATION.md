@@ -60,3 +60,43 @@ CP-011 GL status: contract identified, integration NOT verified. No GL writes, f
 At the same pinned CST-SUPER-APP commit, `lib/db/src/schema/payments.ts` and `lib/db/src/schema/salesDocuments.ts` declare payments.amount, grand_total and amount_paid as NUMERIC(14,2); the payment_provider enum includes only paylabs. The portal now enforces the same exact range and distinguishes manual reservations by the persisted source/idempotency metadata, matching synthetic order ID, merchant reference and absence of a provider payment URL. A provider enum or a requested method alone does not prove that the payment is manual. Gateway-owned mutations must go through the authorized Finance/provider path rather than the standalone portal's manual status endpoint. Unchanged status replays remain no-ops. Ambiguous historical rows or overwritten provenance may now need authorized manual reconciliation; do not restore metadata by guessing.
 
 `customerPortalFinanceConsumer.ts` is central-mode, non-production only and explicitly restricts event/payment/document company to company 1, with a company/project-specific tax and revenue configuration. Its call to postSalesInvoice is not passed the consumer's transaction client; settlement and processing-state updates use that client. An event or processing status alone is not proof of an atomic journal/settlement result. `routes/payments.ts` invokes the payment confirmation helper and legacy posting/recalculation after the paid transition. This is separate from the portal's manual AR transaction; do not invoke the upstream webhook or simulate-paid route to force a journal. Further work requires an agreed shared lock order and verified recovery/idempotency semantics across both repositories, including partial payment and posting failure. No finance consumer, new event producer, mode change or journal creation is enabled in this PR.
+
+
+## CP-019: payment lifecycle and AR/GL acceptance boundary
+
+The portal manual payment review now requires the exact proof identifier shown to
+the reviewer; stale or foreign proof identifiers and multiple submitted proofs
+are conflicts. The standalone purchase payment path shares the PO advisory lock
+with gateway reservation and purchase webhook settlement. The same evidence hash
+is serialized across POs. An unknown-expiry pending gateway reservation is not
+silently replaced, and a new manual approval cannot clear an unresolved gateway
+payment. This prevents a second local authorization; it does not prove that a
+bank transfer or delayed external callback cannot result in an overpayment.
+Such payments require reconciliation, not deletion or an invented refund.
+
+The isolated billing lifecycle test covers manual DP and full payment, duplicate
+review, stale proof, unresolved gateway charge, audit failure rollback and AR
+reconciliation. A paid sales replay checks the recorded invoice against the
+canonical paid/reserved rows and rejects historical drift without changing it.
+
+GL acceptance remains a separate, blocking cross-repository integration task.
+Re-read CST-SUPER-APP at b6fe0641886a634dc82bc43023985a9fbfb9b918:
+
+- customerPortalPaymentFinance.ts blob 53503ece260782669802061ca19df57e9c580a18:
+  payment-first lock and non-legacy event creation are incompatible with the
+  portal invoice-first lock unless both writers agree on a shared protocol.
+- customerPortalFinanceConsumer.ts blob 3337e7a5e0ab81f0516f1b875f5cbe0e8c9012c2:
+  hard-coded company 1 and project-specific mapping, and invoice posting is not
+  passed the settlement client's transaction. An audit/processing event is not
+  proof of balanced journals.
+- financeBoundary.ts blob b175529ae4f20862e4416813a8ab78eaa6b70483:
+  production is deliberately legacy. No central consumer activation is authorized.
+
+Acceptance requires isolated matching source payment, company, sales document,
+AR balance, journal identity and balanced debit/credit entries, plus a test of
+failure after invoice posting but before settlement, retry, reversal and two
+installments. A PO receipt/proof is not a sales invoice journal identity. Do not
+infer COA, posted status or finance company from a PO, create the event table in
+the standalone portal, or backfill/settle active rows. GL integration is not
+implemented by this draft; the finance owner must confirm the canonical schema
+and transaction contract and authorize cross-repository source remediation.
