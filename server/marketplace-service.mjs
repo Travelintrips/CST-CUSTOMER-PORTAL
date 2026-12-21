@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { pool, query } from "./db.mjs";
+import { tenantScopeSql } from "./tenant-scope.mjs";
 import {
   bestEffortNotificationWrite,
   notifyAdmins,
@@ -126,26 +127,23 @@ function actor(user, actorType = "customer") {
   };
 }
 
-async function accessibleCompanyIds(user) {
-  const result = await query(
+async function accessibleCompanyIds(user, db = query, lock = false) {
+  const result = await db(
     `select company_id
        from public.portal_company_members
-      where portal_customer_id = $1 and is_active = true and company_id is not null`,
+      where portal_customer_id = $1 and is_active = true and company_id is not null
+      ${lock ? "order by company_id for share" : ""}`,
     [user.id],
   );
   return result.rows.map((row) => Number(row.company_id)).filter(Number.isInteger);
 }
 
 function ownerSql(alias = "r") {
-  return `(
-    ${alias}.portal_customer_id = $1
-    or lower(coalesce(${alias}.buyer_email, '')) = lower($2)
-    or ${alias}.company_id = any($3::int[])
-  )`;
+  return tenantScopeSql({ alias, emails: ["buyer_email"] });
 }
 
 async function loadOwnedRfq(rfqId, user, { client = query, forUpdate = false } = {}) {
-  const companyIds = await accessibleCompanyIds(user);
+  const companyIds = await accessibleCompanyIds(user, client, forUpdate);
   const result = await client(
     `select r.*
        from public.mkt_rfqs r
