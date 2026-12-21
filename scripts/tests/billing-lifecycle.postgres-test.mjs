@@ -20,10 +20,10 @@ test("CP-011 billing handlers exercise reservation, settlement, replay and rollb
   await fixture.connect();
   try {
     assert.deepEqual((await fixture.query("select current_database() as name,current_user as owner")).rows[0],{name:"cp006_fixture",owner:"cp006_fixture"});
-    for (const name of ["sales_documents","payments","activity_logs","portal_customers","portal_company_members","portal_customer_notifications","portal_customer_profiles","customer_verification_documents","mkt_rfqs","mkt_rfq_lines","mkt_rfq_approvals","mkt_purchase_orders","logistic_orders","logistic_order_items","mkt_gateway_payments"]) {
+    for (const name of ["sales_documents","payments","activity_logs","portal_customers","portal_company_members","portal_customer_notifications","portal_customer_profiles","customer_verification_documents","mkt_rfqs","mkt_rfq_lines","mkt_rfq_approvals","mkt_purchase_orders","logistic_orders","logistic_order_items","mkt_gateway_payments","rfq_activity_logs"]) {
       assert.equal((await fixture.query("select to_regclass($1) as existing",["public."+name])).rows[0].existing,null);
     }
-    for (const name of ["payment_status","sales_payment_status","payment_ref_kind","payment_provider"]) {
+    for (const name of ["payment_status","sales_payment_status","payment_ref_kind","payment_provider","mkt_rfq_status"]) {
       assert.equal((await fixture.query("select to_regtype($1) as existing",["public."+name])).rows[0].existing,null);
     }
     await fixture.query(`
@@ -32,9 +32,11 @@ test("CP-011 billing handlers exercise reservation, settlement, replay and rollb
       create type public.sales_payment_status as enum ('unpaid','partial','paid');
       create type public.payment_ref_kind as enum ('logistic');
       create type public.payment_provider as enum ('paylabs');
-      create table public.mkt_rfqs(id int primary key,rfq_number text,status text,company_id int,portal_customer_id int,buyer_email text,created_at timestamptz default now());
+      create type public.mkt_rfq_status as enum ('draft','submitted','cancelled','customer_review','quoted','awarded');
+      create table public.mkt_rfqs(id int primary key,rfq_number text,status public.mkt_rfq_status,company_id int,portal_customer_id int,buyer_email text,created_at timestamptz default now(),
+        approval_status text default 'none',buyer_approval_level int,approval_requested_at timestamptz,approval_resolved_at timestamptz,updated_at timestamptz);
       create table public.mkt_rfq_lines(id int primary key,rfq_id int,vendor_catalog_item_id int,item_name text,item_description text,item_unit text,requested_qty numeric,target_price_per_unit numeric,notes text,sort_order int);
-      create table public.mkt_rfq_approvals(id int primary key,rfq_id int,approver_level int,status text,requested_at timestamptz,responded_at timestamptz,response_notes text);
+      create table public.mkt_rfq_approvals(id serial primary key,rfq_id int,approver_level int,status text,requested_at timestamptz default now(),responded_at timestamptz,response_notes text,approver_member_id int,responder_member_id int);
       create table public.mkt_purchase_orders(id int primary key,rfq_id int,grand_total numeric);
       insert into public.mkt_rfqs(id,rfq_number,status,company_id,portal_customer_id,buyer_email) values
         (701,'RFQ-A','draft',7,42,'a@example.invalid'),
@@ -66,7 +68,7 @@ test("CP-011 billing handlers exercise reservation, settlement, replay and rollb
         expired_at timestamptz,paid_at timestamptz,created_at timestamptz default now(),updated_at timestamptz default now()
       );
       create table public.portal_customers(id int primary key,role text,account_status text,name text,email text,phone text,company text,customer_type text,auth_version int default 0,avatar_url text,created_at timestamptz default now(),password_hash text);
-      create table public.portal_company_members(portal_customer_id int,company_id int,is_active boolean);
+      create table public.portal_company_members(portal_customer_id int,company_id int,is_active boolean,id serial primary key,buyer_role text default 'requester',approval_level int);
       create table public.portal_customer_profiles(id int primary key,customer_id int);
       create table public.customer_verification_documents(id int primary key,profile_id int,file_url text);
       insert into public.portal_customer_profiles values(11,42),(12,43);
@@ -76,9 +78,10 @@ test("CP-011 billing handlers exercise reservation, settlement, replay and rollb
         (503,11,'customers/43/company-7/documents/ktp/mismapped.pdf'),
         (504,11,'customers/42/company-8/documents/ktp/mismapped.pdf'),
         (505,11,'customers/42/company-7/documents/order-documents/mismapped.pdf');
-      create table public.activity_logs(actor_type text,actor_id text check(actor_id <> '77'),actor_name text,
+      create table public.activity_logs(id serial primary key,rfq_id int,mkt_rfq_id int,mkt_vendor_quote_id int,mkt_purchase_order_id int,actor_type text,actor_id text check(actor_id <> '77'),actor_name text,
         action text, old_value jsonb,new_value jsonb,description text,deduplication_key text);
       create unique index on public.activity_logs(deduplication_key) where deduplication_key is not null;
+      create table public.rfq_activity_logs(rfq_id int,actor_type text,actor_id text,actor_name text,action text,description text);
       create table public.portal_customer_notifications(portal_customer_id int,event_key text,type text,title text,message text,payload jsonb,
         unique(portal_customer_id,event_key));
       insert into public.portal_customers(id,role,account_status,name,email) values(42,'customer','active','Fixture A','a@example.invalid'),(43,'customer','active','Fixture B','b@example.invalid'),(1,'admin','active','Fixture admin','admin@example.invalid');
@@ -277,6 +280,54 @@ test("CP-011 billing handlers exercise reservation, settlement, replay and rollb
     assert.equal((await http(rfqs+"/702",{jwt:bToken})).status,404);
     assert.equal((await quote(bToken,"LOG-B",true)).status,404);
     console.log("CP-015 RFQ isolation, logistic quote race and gateway preservation PASS");
+    // CP-016: actual company approval, with authoritative role/member/level and a race.
+    await fixture.query(`
+      insert into public.portal_customers(id,role,account_status,name,email) values
+        (44,'customer','active','Finance A','finance@example.invalid'),(45,'customer','active','Admin A','company-admin@example.invalid');
+      insert into public.portal_company_members(portal_customer_id,company_id,is_active,buyer_role,approval_level)
+        values(44,7,true,'finance',1),(45,7,true,'admin',2);
+      update public.portal_company_members set buyer_role='admin',approval_level=3,is_active=true where portal_customer_id=43;
+      update public.mkt_rfqs set buyer_approval_level=2 where id=701;
+      insert into public.mkt_rfq_lines(id,rfq_id,item_name,requested_qty) values(1,701,'Synthetic item',1);
+    `);
+    const financeToken=token(44,"finance@example.invalid","customer");
+    const companyAdminToken=token(45,"company-admin@example.invalid","customer");
+    const approvalAction=(id,action,jwt)=>http(rfqs+"/"+id+"/"+action,{method:"POST",jwt,body:{notes:"synthetic decision"}});
+    const requestApproval=await approvalAction(701,"submit",aToken);
+    assert.equal(requestApproval.status,200);
+    assert.equal(requestApproval.body.data.needsApproval,true);
+    assert.equal((await approvalAction(701,"submit",aToken)).body.data.needsApproval,true);
+    assert.deepEqual((await fixture.query("select status,approval_status from public.mkt_rfqs where id=701")).rows[0],{status:"draft",approval_status:"pending"});
+    assert.equal((await fixture.query("select count(*)::int n from public.mkt_rfq_approvals where rfq_id=701")).rows[0].n,1);
+    assert.deepEqual((await http(rfqs+"/pending-approvals",{jwt:aToken})).body.data,[]);
+    assert.deepEqual((await http(rfqs+"/pending-approvals",{jwt:bToken})).body.data,[]);
+    const inbox=await http(rfqs+"/pending-approvals",{jwt:financeToken});
+    assert.equal(inbox.status,200);
+    assert.equal(inbox.body.count,1);
+    assert.equal(inbox.body.data[0].rfqId,701);
+    assert.equal(inbox.body.data[0].pendingApproval.approverLevel,1);
+    assert.equal((await approvalAction(701,"approve",aToken)).status,403);
+    assert.equal((await approvalAction(701,"approve",bToken)).status,404);
+    await fixture.query("update public.mkt_rfq_approvals set approver_level=2 where rfq_id=701");
+    assert.equal((await approvalAction(701,"approve",financeToken)).status,403);
+    await fixture.query("update public.mkt_rfq_approvals set approver_level=1, approver_member_id=(select id from public.portal_company_members where portal_customer_id=45) where rfq_id=701");
+    assert.equal((await approvalAction(701,"approve",financeToken)).status,403);
+    assert.deepEqual((await http(rfqs+"/pending-approvals",{jwt:financeToken})).body.data,[]);
+    const decisions=await Promise.all([approvalAction(701,"approve",companyAdminToken),approvalAction(701,"reject",companyAdminToken)]);
+    assert.deepEqual(decisions.map(x=>x.status).sort(),[200,409]);
+    const result=(await fixture.query("select status,approval_status from public.mkt_rfqs where id=701")).rows[0];
+    assert.deepEqual(result,result.approval_status==="approved"?{status:"submitted",approval_status:"approved"}:{status:"draft",approval_status:"rejected"});
+    const audit=(await fixture.query("select status,responder_member_id from public.mkt_rfq_approvals where rfq_id=701")).rows[0];
+    assert.equal(audit.status,result.approval_status);
+    assert.equal(audit.responder_member_id,(await fixture.query("select id from public.portal_company_members where portal_customer_id=45")).rows[0].id);
+    assert.equal((await fixture.query("select count(*)::int n from public.activity_logs where rfq_id=701 and action in ('rfq_approval_approved','rfq_approval_rejected')")).rows[0].n,1);
+    await fixture.query("update public.portal_company_members set is_active=false where portal_customer_id in (43,45)");
+    assert.equal((await approvalAction(701,"approve",companyAdminToken)).status,404);
+    const duplicateReceipt=await http("/api/mkt/portal/shipments/1/goods-receipts",{jwt:aToken,method:"POST",headers:{"Idempotency-Key":"cp016-duplicate"},body:{receiptType:"full",items:[
+      {shipmentItemId:1,receivedQty:5,acceptedQty:5},{shipmentItemId:1,receivedQty:5,acceptedQty:5}
+    ]}});
+    assert.equal(duplicateReceipt.status,400);
+    console.log("CP-016 company approval authorization, request, decision race and duplicate receipt denial PASS");
     assert.equal((await signed(502,bToken)).status,404);
     assert.equal((await remove(502,bToken)).status,404);
     const revoked=await http(invoices,{jwt:bToken});
@@ -298,7 +349,7 @@ test("CP-011 billing handlers exercise reservation, settlement, replay and rollb
       if(runtime.exitCode===null && runtime.signalCode===null) {runtime.kill("SIGKILL"); await runtimeExited;}
     }
     if (closeDatabase) await closeDatabase();
-    if (created) await fixture.query("drop table public.mkt_gateway_payments,public.logistic_order_items,public.logistic_orders,public.mkt_purchase_orders,public.mkt_rfq_approvals,public.mkt_rfq_lines,public.mkt_rfqs,public.customer_verification_documents,public.portal_customer_profiles,public.portal_customer_notifications,public.activity_logs,public.payments,public.sales_documents,public.portal_company_members,public.portal_customers; drop type public.payment_status,public.sales_payment_status,public.payment_ref_kind,public.payment_provider");
+    if (created) await fixture.query("drop table public.rfq_activity_logs,public.mkt_gateway_payments,public.logistic_order_items,public.logistic_orders,public.mkt_purchase_orders,public.mkt_rfq_approvals,public.mkt_rfq_lines,public.mkt_rfqs,public.customer_verification_documents,public.portal_customer_profiles,public.portal_customer_notifications,public.activity_logs,public.payments,public.sales_documents,public.portal_company_members,public.portal_customers; drop type public.payment_status,public.sales_payment_status,public.payment_ref_kind,public.payment_provider,public.mkt_rfq_status");
     await fixture.end();
   }
 });
