@@ -122,3 +122,6 @@ jobs:
       - run: node --test scripts/tests/tenant-scope.postgres-test.mjs
         env:
           CP006_ISOLATED_DB: "1"
+      - run: node --test scripts/tests/otp-concurrency.postgres-test.mjs
+        env:
+          CP006_ISOLATED_DB: "1"
