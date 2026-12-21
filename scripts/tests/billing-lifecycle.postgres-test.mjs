@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import pg from "pg";
+import bcrypt from "bcryptjs";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
@@ -19,7 +20,7 @@ test("CP-011 billing handlers exercise reservation, settlement, replay and rollb
   await fixture.connect();
   try {
     assert.deepEqual((await fixture.query("select current_database() as name,current_user as owner")).rows[0],{name:"cp006_fixture",owner:"cp006_fixture"});
-    for (const name of ["sales_documents","payments","activity_logs","portal_customers","portal_company_members","portal_customer_notifications"]) {
+    for (const name of ["sales_documents","payments","activity_logs","portal_customers","portal_company_members","portal_customer_notifications","portal_customer_profiles","customer_verification_documents"]) {
       assert.equal((await fixture.query("select to_regclass($1) as existing",["public."+name])).rows[0].existing,null);
     }
     for (const name of ["payment_status","sales_payment_status"]) {
@@ -43,8 +44,17 @@ test("CP-011 billing handlers exercise reservation, settlement, replay and rollb
         provider_merchant_trade_no text unique,payment_method text,payment_url text,raw jsonb,
         expired_at timestamptz,paid_at timestamptz,created_at timestamptz default now(),updated_at timestamptz default now()
       );
-      create table public.portal_customers(id int primary key,role text,account_status text,name text,email text,phone text,company text,customer_type text,auth_version int default 0,avatar_url text,created_at timestamptz default now());
+      create table public.portal_customers(id int primary key,role text,account_status text,name text,email text,phone text,company text,customer_type text,auth_version int default 0,avatar_url text,created_at timestamptz default now(),password_hash text);
       create table public.portal_company_members(portal_customer_id int,company_id int,is_active boolean);
+      create table public.portal_customer_profiles(id int primary key,customer_id int);
+      create table public.customer_verification_documents(id int primary key,profile_id int,file_url text);
+      insert into public.portal_customer_profiles values(11,42),(12,43);
+      insert into public.customer_verification_documents values
+        (501,11,'customers/42/company-7/documents/ktp/fixture.pdf'),
+        (502,12,'customers/43/company-8/documents/ktp/fixture.pdf'),
+        (503,11,'customers/43/company-7/documents/ktp/mismapped.pdf'),
+        (504,11,'customers/42/company-8/documents/ktp/mismapped.pdf'),
+        (505,11,'customers/42/company-7/documents/order-documents/mismapped.pdf');
       create table public.activity_logs(actor_type text,actor_id text check(actor_id <> '77'),actor_name text,
         action text, old_value jsonb,new_value jsonb,description text,deduplication_key text);
       create unique index on public.activity_logs(deduplication_key) where deduplication_key is not null;
@@ -58,6 +68,8 @@ test("CP-011 billing handlers exercise reservation, settlement, replay and rollb
       commit;
     `);
     created = true;
+    const password = "cp014-synthetic-password";
+    await fixture.query("update public.portal_customers set password_hash=$1 where id in (42,43)",[await bcrypt.hash(password,4)]);
     const database = await import("../../server/db.mjs");
     closeDatabase = database.closeDatabase;
     // The disposable service has no TLS. Override only this test process's
@@ -119,6 +131,7 @@ test("CP-011 billing handlers exercise reservation, settlement, replay and rollb
       PATH:process.env.PATH,HOME:process.env.HOME,
       APP_ENV:"test",NODE_ENV:"test",PORT:"18455",
       SESSION_SECRET:secret,SUPABASE_DATABASE_URL_DEV:dsn,
+      PORTAL_RATE_LIMIT_HMAC_KEY:"cp014-fixture-rate-limit-secret-only",
       PORTAL_RELEASE_ID:"cp013-isolated",CUSTOMER_PORTAL_WA_WORKER_ENABLED:"false",
       PORTAL_ALLOWED_ORIGINS:"http://127.0.0.1:5000",
       PORTAL_DRAIN_DELAY_MS:"0",PORTAL_SHUTDOWN_TIMEOUT_MS:"1000",
@@ -177,14 +190,57 @@ test("CP-011 billing handlers exercise reservation, settlement, replay and rollb
     assert.equal((await settleHttp(adminToken)).status,200);
     assert.equal((await settleHttp(adminToken)).body.replayed,true);
     assert.deepEqual((await fixture.query("select amount_paid,payment_status from public.sales_documents where id=102")).rows[0],{amount_paid:"20.00",payment_status:"partial"});
+    // CP-014: password-authenticated HTTP session and private verification document boundaries.
+    const auth="/api/portal/auth";
+    const login=(email,pw)=>http(auth+"/login",{method:"POST",body:{email,password:pw}});
+    const loggedIn=await login(" A@example.invalid ",password);
+    assert.equal(loggedIn.status,200);
+    assert.equal(loggedIn.body.user.id,42);
+    assert.equal(loggedIn.body.user.password_hash,undefined);
+    const sessionCookie=loggedIn.headers.getSetCookie().find(value=>value.startsWith("portal_session="));
+    assert.ok(sessionCookie.includes("HttpOnly"));
+    assert.ok(sessionCookie.includes("SameSite=Lax"));
+    const cookie=sessionCookie.split(";")[0];
+    assert.equal((await http(invoices,{headers:{Cookie:cookie}})).status,200);
+    assert.equal((await login("a@example.invalid","wrong")).status,401);
+    await fixture.query("update public.portal_customers set account_status='suspended' where id=43");
+    assert.equal((await login("b@example.invalid",password)).status,401);
+    assert.equal((await http(auth+"/set-cookie",{method:"POST",jwt:bToken})).status,401);
+    await fixture.query("update public.portal_customers set account_status='active' where id=43");
+    for(let i=0;i<7;i++) assert.equal((await login("a@example.invalid","wrong")).status,401);
+    assert.equal((await login("a@example.invalid",password)).status,429);
+    const exchange=await http(auth+"/set-cookie",{method:"POST",jwt:loggedIn.body.token});
+    assert.equal(exchange.status,204);
+    assert.ok(exchange.headers.getSetCookie().some(value=>value.startsWith("portal_session=")));
+    const logout=await http(auth+"/logout",{method:"POST",headers:{Cookie:cookie}});
+    assert.equal(logout.status,204);
+    assert.ok(logout.headers.getSetCookie().some(value=>value.startsWith("portal_session=")&&value.includes("Max-Age=0")));
+    const verification="/api/customer-verification";
+    const signed=(id,jwt)=>http(verification+"/signed-url/"+id,{jwt});
+    const remove=(id,jwt)=>http(verification+"/documents/"+id,{jwt,method:"DELETE"});
+    assert.equal((await signed(501)).status,401);
+    // Valid paths reach intentionally unconfigured storage (503); no remote call occurs.
+    assert.equal((await signed(501,aToken)).status,503);
+    assert.equal((await signed(502,bToken)).status,503);
+    for(const id of [502,503,504,505]){
+      assert.equal((await signed(id,aToken)).status,404);
+      assert.equal((await remove(id,aToken)).status,404);
+    }
+    assert.equal((await fixture.query("select count(*)::int n from public.customer_verification_documents")).rows[0].n,5);
     await fixture.query("update public.portal_company_members set is_active=false where portal_customer_id=43");
+    assert.equal((await signed(502,bToken)).status,404);
+    assert.equal((await remove(502,bToken)).status,404);
     const revoked=await http(invoices,{jwt:bToken});
     assert.equal(revoked.status,200);
     assert.deepEqual(revoked.body,[]);
     assert.equal((await reserveHttp(bToken,102,"cp013-revoked","1.00")).status,404);
     await fixture.query("update public.portal_customers set auth_version=1 where id=43");
     assert.equal((await http(invoices,{jwt:bToken})).status,401);
+    const staleExchange=await http(auth+"/set-cookie",{method:"POST",jwt:bToken});
+    assert.equal(staleExchange.status,401);
+    assert.equal(staleExchange.headers.get("set-cookie"),null);
     assert.equal((await http(invoices,{jwt:token(43,"b@example.invalid","customer",1)})).status,200);
+    console.log("CP-014 password login, rate limit, cookie exchange and verification object boundary PASS");
     console.log("CP-013 HTTP acceptance: CORS, JWT, tenant scope, payment and admin authorization PASS");
   } finally {
     if(runtime && runtime.exitCode===null && runtime.signalCode===null) {
@@ -193,7 +249,7 @@ test("CP-011 billing handlers exercise reservation, settlement, replay and rollb
       if(runtime.exitCode===null && runtime.signalCode===null) {runtime.kill("SIGKILL"); await runtimeExited;}
     }
     if (closeDatabase) await closeDatabase();
-    if (created) await fixture.query("drop table public.portal_customer_notifications,public.activity_logs,public.payments,public.sales_documents,public.portal_company_members,public.portal_customers; drop type public.payment_status,public.sales_payment_status");
+    if (created) await fixture.query("drop table public.customer_verification_documents,public.portal_customer_profiles,public.portal_customer_notifications,public.activity_logs,public.payments,public.sales_documents,public.portal_company_members,public.portal_customers; drop type public.payment_status,public.sales_payment_status");
     await fixture.end();
   }
 });
