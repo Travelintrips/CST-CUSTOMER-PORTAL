@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, useRef } from "react";
 import { useLocation, Link, useSearch } from "wouter";
 import { isAuthenticated } from "@/lib/auth";
 import { useQuery } from "@tanstack/react-query";
@@ -78,6 +78,8 @@ export default function PortalInvoice() {
   const [detailError, setDetailError] = useState("");
   const [paymentSubmitting, setPaymentSubmitting] = useState(false);
   const [paymentMessage, setPaymentMessage] = useState("");
+  const paymentInFlight=useRef(false);
+  const pendingKeys=useRef(new Map<number,string>());
 
   useEffect(() => {
     if (!authed) setLocation("/login");
@@ -125,28 +127,33 @@ export default function PortalInvoice() {
   }
 
   async function submitPayment() {
-    if (!selected || (selected.outstanding ?? 0) <= 0 || paymentSubmitting) return;
+    if (!selected || (selected.outstanding ?? 0) <= 0 || paymentSubmitting || paymentInFlight.current) return;
+    paymentInFlight.current=true;
     setPaymentSubmitting(true);
     setPaymentMessage("");
     try {
       const randomPart = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+      const key=pendingKeys.current.get(selected.id)??`portal-payment-${selected.id}-${randomPart}`;
+      pendingKeys.current.set(selected.id,key);
       const response = await fetch(`/api/portal/me/invoices/${selected.id}/payments`, {
         method: "POST",
         credentials: "include",
         headers: {
           "Content-Type": "application/json",
-          "Idempotency-Key": `portal-payment-${selected.id}-${randomPart}`,
+          "Idempotency-Key": key,
         },
         body: JSON.stringify({ paymentMethod: "portal_manual" }),
       });
       const body = await response.json();
       if (!response.ok) throw new Error(body.message ?? "Gagal membuat payment");
+      pendingKeys.current.delete(selected.id);
       setPaymentMessage("Payment berhasil dibuat dan menunggu konfirmasi admin.");
       await refetch();
       await openDetail(selected.id);
     } catch (cause) {
       setPaymentMessage(cause instanceof Error ? cause.message : "Gagal membuat payment");
     } finally {
+      paymentInFlight.current=false;
       setPaymentSubmitting(false);
     }
   }
