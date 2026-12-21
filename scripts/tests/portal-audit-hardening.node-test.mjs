@@ -541,3 +541,23 @@ test("CP-010 WhatsApp OTP uses the actual asynchronous Fonnte configuration reso
   assert.ok(!handler.includes("!fonnteConfigured()"));
   assert.ok(handler.indexOf("!(await customerPortalFonnteConfigured())") < handler.indexOf("await sendWhatsAppOtp(phone, code)"));
 });
+
+test("CP-010 WhatsApp login claims token before identity and trusted-device writes inside one transaction", () => {
+  const source = readFileSync(new URL("../../server/auth-providers.mjs", import.meta.url), "utf8");
+  const login = source.split("export async function handleWaLogin")[1].split("export async function handleWaRegister")[0];
+  assert.ok(login.includes("withTransaction(async (dbQuery)"));
+  assert.ok(login.includes("limit 1 for update"));
+  const lookup = login.indexOf("const challengeResult = await dbQuery(");
+  const notRegistered = login.indexOf("return { notRegistered: true }");
+  const claim = login.indexOf("const consumed = await dbQuery(");
+  const check = login.indexOf("if (!consumed.rows[0])");
+  const identity = login.indexOf('await linkIdentity(users[0].id, "whatsapp", challenge.phone, dbQuery)');
+  const device = login.indexOf("insert into public.trusted_devices");
+  const response = login.indexOf("json(response, 200");
+  assert.ok(lookup >= 0 && lookup < notRegistered && notRegistered < claim && claim < check && check < identity && identity < device && device < response);
+  assert.ok(login.slice(lookup, claim).includes("purpose = 'login'"));
+  assert.ok(login.slice(claim, check).includes("purpose = 'login'"));
+  assert.ok(login.slice(claim, check).includes("expires_at > clock_timestamp()"));
+  assert.ok(login.includes("findUserByPhone(challenge.phone, dbQuery)"));
+  assert.ok(login.includes("if (!accountIsUsable(users[0]))"));
+});
