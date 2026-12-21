@@ -530,3 +530,14 @@ test("CP-010 failed OTP delivery retains the latest expired challenge for both c
     assert.ok(!source.includes("delete from public." + table + " where id = $1"));
   }
 });
+
+test("CP-010 WhatsApp OTP uses the actual asynchronous Fonnte configuration resolver", () => {
+  const source = readFileSync(new URL("../../server/auth-providers.mjs", import.meta.url), "utf8");
+  const config = readFileSync(new URL("../../server/fonnte-config.mjs", import.meta.url), "utf8");
+  const handler = source.split("export async function handleWaOtpRequest")[1].split("export async function handleWaOtpVerify")[0];
+  assert.match(source, /import\s*\{[^}]*\bcustomerPortalFonnteConfigured\b[^}]*\}\s*from "\.\/fonnte-config\.mjs"/);
+  assert.match(config, /export async function customerPortalFonnteConfigured\(/);
+  assert.ok(handler.includes("!(await customerPortalFonnteConfigured())"));
+  assert.ok(!handler.includes("!fonnteConfigured()"));
+  assert.ok(handler.indexOf("!(await customerPortalFonnteConfigured())") < handler.indexOf("await sendWhatsAppOtp(phone, code)"));
+});
