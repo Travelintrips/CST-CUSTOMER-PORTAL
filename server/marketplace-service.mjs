@@ -734,7 +734,11 @@ async function customerDecision(user, rfqId, approved, reason = null, idempotenc
     if (!quote) fail(409, "Quotation yang diajukan tidak ditemukan.");
     if (!approved) {
       await db("update public.mkt_rfqs set status='quoted', approval_status='rejected', approval_resolved_at=now(), proposed_quote_id=null, updated_at=now() where id=$1", [rfq.id]);
-      await db("update public.mkt_vendor_quotes set status='requote_requested', requote_notes=$1, requote_round=requote_round+1, updated_at=now() where id=$1", [reason]);
+      const changed = await db(
+        "update public.mkt_vendor_quotes set status='requote_requested', requote_notes=$1, requote_round=coalesce(requote_round,0)+1, updated_at=now() where id=$2 and rfq_id=$3 and status in ('submitted','selected')",
+        [reason, quote.id, rfq.id],
+      );
+      if (changed.rowCount !== 1) fail(409, "Quotation sudah berubah. Muat ulang sebelum menolak.");
       await writeEvent(
         db,
         {
@@ -747,7 +751,7 @@ async function customerDecision(user, rfqId, approved, reason = null, idempotenc
           newValue: { status: "quoted", approvalStatus: "rejected" },
           description: reason || "Quotation ditolak customer",
         },
-        `rfq:${rfq.id}:customer-reject:${quote.id}:${idempotencyKey ?? quote.requote_round}`,
+        `rfq:${rfq.id}:customer-reject:${quote.id}:${quote.requote_round ?? 0}`,
       );
       await customerNotification(db, rfq, `rfq-${rfq.id}-customer-rejected-${quote.id}`, "rfq_quote_rejected", "Quotation ditolak", reason || "Quotation ditolak dan dikembalikan untuk evaluasi.");
       await notifyAdmins(db, {
