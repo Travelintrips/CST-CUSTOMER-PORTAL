@@ -350,6 +350,7 @@ test("CP-011 billing handlers exercise reservation, settlement, replay and rollb
     assert.equal(staleExchange.status,401);
     assert.equal(staleExchange.headers.get("set-cookie"),null);
     assert.equal((await http(invoices,{jwt:token(43,"b@example.invalid","customer",1)})).status,200);
+    {
     // CP-017: quote rejection and receipt lifecycle through the local HTTP runtime.
     await fixture.query(`
       alter table public.activity_logs add constraint cp017_rollback check(description <> 'fixture rollback' and coalesce(deduplication_key,'') <> 'goods-receipt:1101:cp017-rollback');
@@ -429,6 +430,7 @@ test("CP-011 billing handlers exercise reservation, settlement, replay and rollb
     assert.ok(Math.abs(new Date(racePo.payment_due_at).getTime()-Date.now()-7*86400000)<60000);
     assert.equal((await fixture.query("select count(*)::int n from public.activity_logs where mkt_purchase_order_id=902 and action='po_completed'")).rows[0].n,1);
     console.log("CP-017 quote rejection, rollback, receipt replay, sibling concurrency, POD and NET 7 completion PASS");
+    }
     console.log("CP-014 password login, rate limit, cookie exchange and verification object boundary PASS");
     console.log("CP-013 HTTP acceptance: CORS, JWT, tenant scope, payment and admin authorization PASS");
   } finally {
