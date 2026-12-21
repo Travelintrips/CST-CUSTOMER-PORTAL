@@ -99,3 +99,34 @@ test("CP-010 service-request membership and parent locks prevent concurrent revo
     await Promise.allSettled(clients.map(c=>c.end()));
   }
 });
+
+test("CP-011 sales payment totals reject cross-company and missing ownership on company invoices", async () => {
+  assert.equal(process.env.GITHUB_ACTIONS,"true");
+  assert.equal(process.env.CP006_ISOLATED_DB,"1");
+  const client = new pg.Client({host:"127.0.0.1",port:55432,database:"cp006_fixture",user:"cp006_fixture",
+    password:"cp006-fixture-password",ssl:false,connectionTimeoutMillis:5000});
+  await client.connect();
+  try {
+    assert.deepEqual((await client.query("select current_database() as name, current_user as owner")).rows[0],{name:"cp006_fixture",owner:"cp006_fixture"});
+    assert.equal((await client.query("select to_regclass('public.payments') as existing")).rows[0].existing,null);
+    await client.query("begin");
+    await client.query("create table public.payments (ref_kind text, ref_id int, company_id int, amount numeric, status text)");
+    const source = readFileSync(new URL("../../server/billing-operations.mjs",import.meta.url),"utf8");
+    const section = source.split("async function loadPaymentTotals")[1].split("async function paymentsForInvoice")[0];
+    const sql = section.split("`")[1];
+    const {invoiceBalance} = await import("../../server/billing-money.mjs");
+    const invoice = {grand_total:"100.00",amount_paid:"20.00",payment_status:"partial"};
+    const totals = async () => (await client.query(sql,[101,7])).rows[0];
+    await client.query("insert into public.payments values ('sales',101,7,20,'paid'),('sales',101,7,10,'pending'),('sales',102,8,100,'paid')");
+    assert.equal(invoiceBalance(invoice,await totals()).available,7000n);
+    await client.query("insert into public.payments values ('sales',101,8,5,'pending')");
+    const mismatch = await totals();
+    assert.equal(String(mismatch.invalid_amounts),"1");
+    assert.throws(()=>invoiceBalance(invoice,mismatch),{statusCode:409});
+    await client.query("update public.payments set company_id=null where ref_id=101 and company_id=8");
+    const missing = await totals();
+    assert.equal(String(missing.invalid_amounts),"1");
+    assert.throws(()=>invoiceBalance(invoice,missing),{statusCode:409});
+    await client.query("rollback");
+  } finally { await client.end(); }
+});
