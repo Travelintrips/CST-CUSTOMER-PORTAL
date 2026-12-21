@@ -5,7 +5,7 @@ import { pool, query } from "./db.mjs";
 import { createDistributedRateLimiter, trustedRateLimitPeer } from "./distributed-rate-limit.mjs";
 import { createSession, sessionCookies } from "./session.mjs";
 import { isIsolatedTestAuthEnabled } from "./portal-security-contract.mjs";
-import { resolveCustomerPortalFonnteToken } from "./fonnte-config.mjs";
+import { customerPortalFonnteConfigured, resolveCustomerPortalFonnteToken } from "./fonnte-config.mjs";
 
 const APP_ENV = process.env.APP_ENV ?? process.env.NODE_ENV ?? "development";
 const IS_PRODUCTION =
@@ -1430,7 +1430,7 @@ export async function handleWaOtpRequest(request, response) {
     [phone, await bcrypt.hash(code, 10)],
   );
   const challengeId = inserted.rows[0]?.id;
-  if (!SAFE_DEV_AUTH && !fonnteConfigured()) {
+  if (!SAFE_DEV_AUTH && !(await customerPortalFonnteConfigured())) {
     await query("update public.wa_otp_codes set expires_at = now() where id = $1 and verified = false", [challengeId]);
     throw errorWithStatus(503, "Layanan WhatsApp belum dikonfigurasi. Hubungi admin.");
   }
