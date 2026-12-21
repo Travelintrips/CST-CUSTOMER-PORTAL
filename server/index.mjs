@@ -2780,6 +2780,7 @@ async function handleLogisticCustomerRoutes(request, response, url, user, body =
       sendError(response, 400, "Alasan revisi quotation wajib diisi.");
       return true;
     }
+    const companyIds = await getAccessibleCompanyIds(user);
     const updated = await query(
       `update public.logistic_orders
           set customer_quote_status=$1,
@@ -2793,9 +2794,17 @@ async function handleLogisticCustomerRoutes(request, response, url, user, body =
               end,
               updated_at=now()
         where id=$3
+          and customer_quote_status='pending_customer_approval'
+          and coalesce(final_selling_price,final_price,0)=$7
+          and approved_quote_id is not distinct from $8
+          and ${tenantScopeSql({emails:["email"],customerParam:4,emailParam:5,companyParam:6})}
         returning *`,
-      [approved ? "approved" : "revision_requested", note, row.id],
+      [approved ? "approved" : "revision_requested", note, row.id, user.id, user.email, companyIds, row.final_selling_price ?? row.final_price ?? 0, row.approved_quote_id ?? null],
     );
+    if (!updated.rowCount) {
+      sendError(response, 409, "Quotation atau hak akses berubah. Muat ulang sebelum merespons.");
+      return true;
+    }
     await query(
       `insert into public.portal_customer_notifications
          (portal_customer_id,event_key,type,title,message,payload,is_read,created_at)
@@ -2819,42 +2828,55 @@ async function handleLogisticCustomerRoutes(request, response, url, user, body =
 
   if (request.method === "PATCH" && orderNumberMatch?.[2] === "payment-proof") {
     const orderNumber = decodeURIComponent(orderNumberMatch[1]);
-    const row = await getOwnedLogisticOrder(user, orderNumber);
-    if (!row) {
-      sendError(response, 404, "Order logistik tidak ditemukan.");
-      return true;
-    }
-    if (row.customer_quote_status !== "approved") {
-      sendError(response, 409, "Quotation harus disetujui sebelum mengunggah bukti pembayaran.");
-      return true;
-    }
-    if (row.payment_status === "paid") {
-      sendError(response, 409, "Order ini sudah lunas.");
-      return true;
-    }
-    await query(
-      `update public.mkt_gateway_payments
-          set status='expired'::payment_status,updated_at=now()
-        where ref_kind='logistic'::payment_ref_kind
-          and ref_id=$1
-          and provider='paylabs'::payment_provider
-          and status='pending'::payment_status`,
-      [row.id],
-    );
+    const initial = await getOwnedLogisticOrder(user, orderNumber);
+    if (!initial) { sendError(response, 404, "Order logistik tidak ditemukan."); return true; }
     const proofUrl = String(body.proofUrl ?? "").trim();
-    const expectedProofPrefix = `customers/${Number(user.id)}/`;
-    if (!proofUrl || !proofUrl.startsWith(expectedProofPrefix)) {
-      sendError(response, 400, "Object path bukti pembayaran tidak valid.");
-      return true;
+    const client = await pool.connect();
+    let saved;
+    try {
+      const db = client.query.bind(client);
+      await db("begin");
+      // Match the Paylabs reservation lock; do not expire a gateway payment locally.
+      await db("select pg_advisory_xact_lock($1,$2)", [481519, Number(initial.id)]);
+      const companyIds = await getAccessibleCompanyIds(user, db, true);
+      const row = (await db(
+        `select * from public.logistic_orders where id=$1 and
+           ${tenantScopeSql({emails:["email"],customerParam:2,emailParam:3,companyParam:4})}
+         for update`, [initial.id, user.id, user.email, companyIds],
+      )).rows[0];
+      const reject = (statusCode, message) => { throw Object.assign(new Error(message), {statusCode}); };
+      if (!row) reject(404, "Order logistik tidak ditemukan.");
+      if (row.customer_quote_status !== "approved") reject(409, "Quotation harus disetujui sebelum mengunggah bukti pembayaran.");
+      if (row.payment_status === "paid" || row.payment_status === "proof_submitted") reject(409, "Pembayaran sudah diterima atau menunggu verifikasi.");
+      const expectedScope = row.company_id == null ? "unassigned" : `company-${Number(row.company_id)}`;
+      const parts = proofUrl.split("/");
+      if (Number(row.portal_customer_id) !== Number(user.id) ||
+          !validCustomerDocumentPath(proofUrl, {customerId:Number(user.id), companyIds}) ||
+          parts.length !== 6 || parts[2] !== expectedScope || parts[4] !== "order-documents") {
+        reject(400, "Object path bukti pembayaran tidak valid.");
+      }
+      const pending = await db(
+        `select 1 from public.mkt_gateway_payments
+          where ref_kind='logistic'::payment_ref_kind and ref_id=$1
+            and provider='paylabs'::payment_provider
+            and status in ('pending'::payment_status,'paid'::payment_status)
+          limit 1`, [row.id],
+      );
+      if (pending.rowCount) reject(409, "Pembayaran gateway memerlukan rekonsiliasi sebelum transfer manual.");
+      saved = (await db(
+        `update public.logistic_orders
+            set payment_proof_url=$1,payment_status='proof_submitted',updated_at=now()
+          where id=$2 returning *`, [proofUrl, row.id],
+      )).rows[0];
+      if (!saved) reject(409,"Order berubah. Muat ulang sebelum mencoba kembali.");
+      await db("commit");
+    } catch (error) {
+      await client.query("rollback").catch(() => {});
+      throw error;
+    } finally {
+      client.release();
     }
-    const updated = await query(
-      `update public.logistic_orders
-          set payment_proof_url = $1, payment_status = 'proof_submitted', updated_at = now()
-        where id = $2
-        returning *`,
-      [proofUrl, row.id],
-    );
-    sendJson(response, 200, await logisticOrderResponse(updated.rows[0], await getLogisticItems(row.id)));
+    sendJson(response, 200, await logisticOrderResponse(saved, await getLogisticItems(saved.id)));
     return true;
   }
 
