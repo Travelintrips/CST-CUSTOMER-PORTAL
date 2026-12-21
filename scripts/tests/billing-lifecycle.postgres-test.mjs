@@ -585,6 +585,41 @@ test("CP-011 billing handlers exercise reservation, settlement, replay and rollb
       await fixture.query("update public.payments set company_id=8 where id=$1",[gateway]);
     }
     console.log("CP-019B AR replay drift and cross-company reconciliation projection PASS");
+    // CP-019C: simulate the paired canonical refund ledger AFTER all legacy
+    // acceptance assertions. Portal is a read/AR consumer, not refund owner.
+    await fixture.query(`
+      create table public.customer_portal_payment_refunds(payment_id int primary key,company_id int,sales_document_id int,amount numeric(14,2),journal_entry_id int);
+      insert into public.portal_company_members values(42,1,true);
+      insert into public.sales_documents(id,doc_number,kind,status,invoice_status,payment_status,amount_paid,customer_id,customer_name,total_amount,grand_total,company_id)
+        values(103,'CP019C-REFUND','invoice','confirmed','invoiced','unpaid',0,42,'Fixture owner',100,100,1);
+    `);
+    try{
+      const original=await reserve("cp019c-refunded-original","100.00",customer,103);
+      assert.equal(original.status,201);
+      const rp=original.body.payment.id;
+      assert.equal((await settle(rp)).status,200);
+      // Fixture represents a committed canonical full refund; actual posting
+      // and bank evidence tested in paired CST-SUPER-APP CI, not fabricated here.
+      await fixture.query("insert into public.customer_portal_payment_refunds values($1,1,103,100,9001)",[rp]);
+      await fixture.query("update public.sales_documents set amount_paid=0,payment_status='unpaid' where id=103");
+      const detail=await call(handleCustomerInvoices,{request:{method:"GET"},user:customer,invoiceId:103});
+      assert.equal(detail.status,200);
+      assert.equal(detail.body.outstanding,100);
+      assert.equal(detail.body.payments.find(p=>p.id===rp).refundStatus,"refunded");
+      assert.equal(detail.body.payments.find(p=>p.id===rp).refundedAmount,100);
+      assert.equal((await reserve("cp019c-refunded-original","100.00",customer,103)).status,409);
+      await assert.rejects(settle(rp),{statusCode:409});
+      const replacement=await reserve("cp019c-new-after-refund","100.00",customer,103);
+      assert.equal(replacement.status,201);
+      assert.equal((await reserve("cp019c-overbook-after-refund","1.00",customer,103)).status,409);
+      await fixture.query("update public.customer_portal_payment_refunds set company_id=8 where payment_id=$1",[rp]);
+      assert.equal((await reserve("cp019c-mismatch-after-refund","1.00",customer,103)).status,409);
+      await fixture.query("update public.customer_portal_payment_refunds set company_id=1 where payment_id=$1",[rp]);
+      assert.equal((await settle(replacement.body.payment.id)).status,200);
+      assert.deepEqual((await fixture.query("select amount_paid,payment_status from public.sales_documents where id=103")).rows[0],{amount_paid:"100.00",payment_status:"paid"});
+      console.log("CP019C_PORTAL_REFUND_PROJECTION_NET_AR_REPLAY_COMPANY_PASS");
+    }finally{await fixture.query("drop table public.customer_portal_payment_refunds")}
+
     console.log("CP-019 exact proof, gateway pending, DP and full payment, duplicate approval, rollback, AR reconciliation PASS");
     }
     console.log("CP-014 password login, rate limit, cookie exchange and verification object boundary PASS");

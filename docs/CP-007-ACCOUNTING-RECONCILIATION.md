@@ -100,3 +100,8 @@ infer COA, posted status or finance company from a PO, create the event table in
 the standalone portal, or backfill/settle active rows. GL integration is not
 implemented by this draft; the finance owner must confirm the canonical schema
 and transaction contract and authorize cross-repository source remediation.
+
+
+## CP-019C draft: refund-aware portal reads
+
+Canonical Finance Owner/GL and bank evidence belong to paired CST-SUPER-APP draft #21. The standalone portal does not create or mutate the refund ledger, invoke refunds, alter OTP, or activate workers. Where the canonical ledger exists, it computes net AR as paid receipts minus full posted refunds and exposes refund amount/status independently of the immutable original payment. A refunded payment cannot be replayed as a new payment; reservations are checked against net AR. Where the table is not installed, legacy behavior is unchanged. All changes remain draft; synthetic fixture does not prove active DB grants/RLS or UI acceptance.
