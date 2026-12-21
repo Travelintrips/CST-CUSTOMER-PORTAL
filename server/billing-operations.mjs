@@ -541,7 +541,14 @@ export async function handleAdminPayments({ request, response, user, sendJson, s
     const payment = paymentResult.rows[0];
     if (!payment) fail(404, "Payment tidak ditemukan.");
     requirePaymentCompanyMatch(payment, invoice);
-    if (payment.status === nextStatus) return { payment: mapPayment(payment), invoice: null, replayed: true };
+    if (payment.status === nextStatus) {
+      // A paid replay is not evidence of reconciled receivables. Do not
+      // certify historical drift or silently rewrite invoice totals.
+      if (nextStatus === "paid") {
+        invoiceBalance(invoice, await loadPaymentTotals(db, invoice.id, invoice.company_id));
+      }
+      return { payment: mapPayment(payment), invoice: null, replayed: true };
+    }
     if (!isPortalManualPayment(payment)) fail(409, "Perubahan pembayaran gateway harus melalui jalur Finance/provider yang berwenang.");
     if (payment.status === "paid" && nextStatus !== "paid") {
       fail(409, "Payment paid tidak dapat dibatalkan melalui portal.");
