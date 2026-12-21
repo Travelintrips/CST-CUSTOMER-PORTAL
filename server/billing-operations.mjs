@@ -24,6 +24,12 @@ function fail(statusCode, message) {
   throw error;
 }
 
+function requirePaymentCompanyMatch(payment, invoice) {
+  if (payment.company_id !== invoice.company_id) {
+    fail(409, "Perusahaan payment dan invoice tidak sesuai; perlu rekonsiliasi.");
+  }
+}
+
 function integer(value, label) {
   const parsed = Number(value);
   if (!Number.isInteger(parsed) || parsed <= 0) fail(400, `${label} tidak valid.`);
@@ -260,28 +266,30 @@ async function listInvoices(user, { admin = false } = {}) {
 }
 
 
-async function loadPaymentTotals(db, invoiceId) {
+async function loadPaymentTotals(db, invoiceId, companyId) {
   const result = await db(
     `select coalesce(sum(amount) filter (where status = 'paid'), 0) as paid,
             coalesce(sum(amount) filter (where status = 'pending'), 0) as reserved,
             count(*) filter (where status in ('paid', 'pending') and
-              (amount is null or amount <= 0 or amount <> trunc(amount::numeric, 2))) as invalid_amounts
+              (amount is null or amount <= 0 or amount <> trunc(amount::numeric, 2)
+                or company_id is distinct from $2)) as invalid_amounts
        from public.payments
       where ref_kind = 'sales' and ref_id = $1`,
-    [invoiceId],
+    [invoiceId, companyId],
   );
   return result.rows[0];
 }
 
-async function paymentsForInvoice(id, db = query) {
+async function paymentsForInvoice(id, companyId, db = query) {
   const result = await db(
     `select id, ref_kind, ref_id, ref_doc_number, amount, status, provider,
             provider_order_id, provider_merchant_trade_no, payment_method,
             payment_url, expired_at, paid_at, created_at, updated_at
        from public.payments
       where ref_kind = 'sales' and ref_id = $1
+        and company_id is not distinct from $2
       order by created_at desc, id desc`,
-    [id],
+    [id, companyId],
   );
   return result.rows.map(mapPayment);
 }
@@ -335,7 +343,7 @@ export async function handleCustomerInvoices({ request, response, user, sendJson
       sendJson(response, 200, {
         ...mapInvoice(row),
         paymentProof: await paymentProofForInvoice(row),
-        payments: await paymentsForInvoice(row.id),
+        payments: await paymentsForInvoice(row.id, row.company_id),
         lines: await linesForInvoice(row.id),
       });
       return;
@@ -357,7 +365,7 @@ export async function handleCustomerInvoices({ request, response, user, sendJson
       const requestedMethod = text(body.paymentMethod, "portal_manual");
       await db("select pg_advisory_xact_lock(hashtextextended($1, 0))", [key]);
       const existing = await db(
-        `select id, ref_kind, ref_id, ref_doc_number, amount, status, provider,
+        `select id, ref_kind, ref_id, ref_doc_number, amount, status, provider, company_id,
                 provider_order_id, provider_merchant_trade_no, payment_method,
                 payment_url, expired_at, paid_at, created_at, updated_at
            from public.payments
@@ -367,6 +375,7 @@ export async function handleCustomerInvoices({ request, response, user, sendJson
         [key],
       );
       if (existing.rows[0]) {
+        requirePaymentCompanyMatch(existing.rows[0], invoice);
         validatePaymentReplay(existing.rows[0], { invoiceId: invoice.id, requestedAmount: body.amount, requestedMethod });
         return { payment: mapPayment(existing.rows[0]), replayed: true };
       }
@@ -374,13 +383,13 @@ export async function handleCustomerInvoices({ request, response, user, sendJson
       if (!INVOICEABLE_STATUSES.has(invoice.status)) {
         fail(409, "Order belum selesai atau tidak dapat dibayar.");
       }
-      const balance = invoiceBalance(invoice, await loadPaymentTotals(db, invoice.id));
+      const balance = invoiceBalance(invoice, await loadPaymentTotals(db, invoice.id, invoice.company_id));
       const amount = centsAsDecimal(reserveInvoiceAmount(balance, body.amount));
       const payment = await db(
         `insert into public.payments
           (ref_kind, ref_id, ref_doc_number, amount, status, provider,
-           provider_order_id, provider_merchant_trade_no, payment_method, raw)
-         values ('sales', $1, $2, $3, 'pending', 'paylabs', $4, $5, $6, $7::jsonb)
+           provider_order_id, provider_merchant_trade_no, payment_method, raw, company_id)
+         values ('sales', $1, $2, $3, 'pending', 'paylabs', $4, $5, $6, $7::jsonb, $8)
          returning id, ref_kind, ref_id, ref_doc_number, amount, status, provider,
                    provider_order_id, provider_merchant_trade_no, payment_method,
                    payment_url, expired_at, paid_at, created_at, updated_at`,
@@ -392,6 +401,7 @@ export async function handleCustomerInvoices({ request, response, user, sendJson
           key,
           requestedMethod,
           JSON.stringify({ source: "customer_portal", idempotencyKey: key }),
+          invoice.company_id,
         ],
       );
       await writeBillingActivity(db, {
@@ -428,7 +438,7 @@ export async function handleAdminInvoices({ request, response, user, sendJson, s
     sendJson(response, 200, {
       ...mapInvoice(row),
       paymentProof: await paymentProofForInvoice(row),
-      payments: await paymentsForInvoice(row.id),
+      payments: await paymentsForInvoice(row.id, row.company_id),
       lines: await linesForInvoice(row.id),
     });
     return;
@@ -519,7 +529,7 @@ export async function handleAdminPayments({ request, response, user, sendJson, s
     if (!ref.rows[0]) fail(404, "Payment tidak ditemukan.");
     const invoice = await loadInvoice(ref.rows[0].ref_id, user, { db, admin: true, forUpdate: true });
     const paymentResult = await db(
-      `select p.id, p.ref_kind, p.ref_id, p.ref_doc_number, p.amount, p.status, p.provider,
+      `select p.id, p.ref_kind, p.ref_id, p.ref_doc_number, p.amount, p.status, p.provider, p.company_id,
               p.provider_order_id, p.provider_merchant_trade_no, p.payment_method,
               p.payment_url, p.expired_at, p.paid_at, p.created_at, p.updated_at
          from public.payments p
@@ -529,6 +539,7 @@ export async function handleAdminPayments({ request, response, user, sendJson, s
     );
     const payment = paymentResult.rows[0];
     if (!payment) fail(404, "Payment tidak ditemukan.");
+    requirePaymentCompanyMatch(payment, invoice);
     if (payment.status === nextStatus) return { payment: mapPayment(payment), invoice: null, replayed: true };
     if (payment.status === "paid" && nextStatus !== "paid") {
       fail(409, "Payment paid tidak dapat dibatalkan melalui portal.");
@@ -541,7 +552,7 @@ export async function handleAdminPayments({ request, response, user, sendJson, s
       if (invoice.invoice_status !== "invoiced" || !INVOICEABLE_STATUSES.has(invoice.status)) {
         fail(409, "Invoice belum diterbitkan atau tidak dapat dibayar.");
       }
-      const balance = invoiceBalance(invoice, await loadPaymentTotals(db, invoice.id));
+      const balance = invoiceBalance(invoice, await loadPaymentTotals(db, invoice.id, invoice.company_id));
       confirmation = confirmInvoiceAmount(balance, payment.amount);
     }
     const updatedPayment = await db(
@@ -618,6 +629,7 @@ export async function handleCustomerPayments({ request, response, user, sendJson
        from public.payments p
        join public.sales_documents s on s.id = p.ref_id and p.ref_kind = 'sales'
       where s.invoice_status = 'invoiced'
+        and p.company_id is not distinct from s.company_id
         and ${tenantScopeSql({ alias: "s", owner: "customer_id", companyParam: 2 })}
       order by p.created_at desc, p.id desc
       limit 200`,
