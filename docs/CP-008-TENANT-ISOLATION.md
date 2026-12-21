@@ -18,3 +18,9 @@ Before implementing shared-table RLS:
 - GL journal integration remains pending independent verification; no canonical GL schema is assumed here.
 
 The CI fixture uses a dedicated loopback PostgreSQL service, synthetic records and no active DSN. Passing it does not establish production-wide database RLS or active database integration.
+
+## CP-012 — isolated RLS boundary proof
+- `scripts/cp012-rls-inventory.sql` inventories catalog metadata only, in a read-only transaction ending in rollback. It is executed automatically on the disposable CI database; execution against any active database requires separate approval. Catalog output may contain internal role/policy names and must remain restricted.
+- `scripts/tests/rls-boundary.postgres-test.mjs` uses three separate authenticated PostgreSQL logins with no superuser or BYPASSRLS rights, an owner-protected identity/membership map, FORCE RLS and USING/WITH CHECK. It exercises visibility, unauthorized CRUD, reassignment, spoofed context, an unmapped login, membership revocation between statements and rollback.
+- This separate-login model is a synthetic proof of policy behavior, not an implementation of the application's current shared-login identity contract. It does not prove concurrent revocation, pooled identity switching, compatibility with other services, or active-table RLS. Do not apply its fixture DDL outside CI.
+- Next gate: authorized catalog inventory, owner/consumer contract review and design of a verified runtime identity boundary before any shared-table policy migration. Accounting GL remains separately gated.
