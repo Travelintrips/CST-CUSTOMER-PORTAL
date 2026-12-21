@@ -50,6 +50,15 @@ async function withTransaction(work) {
   }
 }
 
+// A shared, transaction-scoped lock orders issue and consume for one normalized identity.
+async function withOtpIdentityTransaction(channel, identity, work) {
+  return withTransaction(async (dbQuery) => {
+    await dbQuery("set transaction isolation level read committed");
+    await dbQuery("select pg_advisory_xact_lock(hashtextextended($1::text, 0))", [`customer-portal-otp:${channel}:${identity}`]);
+    return work(dbQuery);
+  });
+}
+
 function oauthError(statusCode, message, code, details = {}) {
   const error = errorWithStatus(statusCode, message);
   error.oauthCode = code;
@@ -1285,24 +1294,26 @@ export async function handleEmailOtpRequest(request, response) {
   await enforceRateLimit(`email-otp-request:email:${email}`, 3, 10 * 60 * 1000);
 
   try {
-    const recent = await query(
-      `select count(*)::int as count
-         from public.portal_email_otp_codes
-        where email = $1
-          and created_at >= now() - interval '10 minutes'`,
-      [email],
-    );
-    if (Number(recent.rows[0]?.count ?? 0) >= 3) {
-      throw errorWithStatus(429, "Terlalu banyak permintaan OTP. Coba lagi nanti.");
-    }
-
     const code = randomCode();
-    const inserted = await query(
-      `insert into public.portal_email_otp_codes (email, code_hash, expires_at)
-       values ($1, $2, now() + interval '10 minutes')
-       returning id`,
-      [email, await bcrypt.hash(code, 10)],
-    );
+    const codeHash = await bcrypt.hash(code, 10);
+    const inserted = await withOtpIdentityTransaction("email", email, async (dbQuery) => {
+      const recent = await dbQuery(
+        `select count(*)::int as count
+           from public.portal_email_otp_codes
+          where email = $1
+            and created_at >= clock_timestamp() - interval '10 minutes'`,
+        [email],
+      );
+      if (Number(recent.rows[0]?.count ?? 0) >= 3) {
+        throw errorWithStatus(429, "Terlalu banyak permintaan OTP. Coba lagi nanti.");
+      }
+      return dbQuery(
+        `insert into public.portal_email_otp_codes (email, code_hash, created_at, expires_at)
+         values ($1, $2, clock_timestamp(), clock_timestamp() + interval '10 minutes')
+         returning id`,
+        [email, codeHash],
+      );
+    });
     const challengeId = inserted.rows[0]?.id;
 
     if (!SAFE_DEV_AUTH && !(await emailConfigured())) {
@@ -1375,11 +1386,11 @@ export async function handleEmailOtpVerify(request, response) {
     || body.company != null;
   if (hasRegistrationIntent) validateRegistrationIntent(registrationIntent);
 
-  const created = await withTransaction(async (dbQuery) => {
+  const created = await withOtpIdentityTransaction("email", email, async (dbQuery) => {
     const consumed = await dbQuery(
       `update public.portal_email_otp_codes as otp
           set verified = true, expires_at = now()
-        where otp.id = $1 and otp.verified = false and otp.expires_at > now() and otp.attempts < 5
+        where otp.id = $1 and otp.verified = false and otp.expires_at > clock_timestamp() and otp.attempts < 5
           and not exists (
             select 1 from public.portal_email_otp_codes newer
             where newer.email = otp.email
@@ -1412,23 +1423,26 @@ export async function handleWaOtpRequest(request, response) {
   await enforceRateLimit(`wa-otp-request:ip:${ip}`, 10, 15 * 60 * 1000);
   await enforceRateLimit(`wa-otp-request:phone:${phone}`, 3, 10 * 60 * 1000);
 
-  const recent = await query(
-    `select count(*)::int as count
-       from public.wa_otp_codes
-      where phone = $1 and purpose = 'login'
-        and created_at >= now() - interval '10 minutes'`,
-    [phone],
-  );
-  if (Number(recent.rows[0]?.count ?? 0) >= 3) {
-    throw errorWithStatus(429, "Terlalu banyak permintaan OTP. Coba lagi nanti.");
-  }
   const code = randomCode();
-  const inserted = await query(
-    `insert into public.wa_otp_codes (phone, code_hash, purpose, expires_at)
-     values ($1, $2, 'login', now() + interval '5 minutes')
-     returning id`,
-    [phone, await bcrypt.hash(code, 10)],
-  );
+  const codeHash = await bcrypt.hash(code, 10);
+  const inserted = await withOtpIdentityTransaction("wa-login", phone, async (dbQuery) => {
+    const recent = await dbQuery(
+      `select count(*)::int as count
+         from public.wa_otp_codes
+        where phone = $1 and purpose = 'login'
+          and created_at >= clock_timestamp() - interval '10 minutes'`,
+      [phone],
+    );
+    if (Number(recent.rows[0]?.count ?? 0) >= 3) {
+      throw errorWithStatus(429, "Terlalu banyak permintaan OTP. Coba lagi nanti.");
+    }
+    return dbQuery(
+      `insert into public.wa_otp_codes (phone, code_hash, purpose, created_at, expires_at)
+       values ($1, $2, 'login', clock_timestamp(), clock_timestamp() + interval '5 minutes')
+       returning id`,
+      [phone, codeHash],
+    );
+  });
   const challengeId = inserted.rows[0]?.id;
   if (!SAFE_DEV_AUTH && !(await customerPortalFonnteConfigured())) {
     await query("update public.wa_otp_codes set expires_at = now() where id = $1 and verified = false", [challengeId]);
@@ -1480,13 +1494,13 @@ export async function handleWaOtpVerify(request, response) {
   }
 
   const verifyToken = crypto.randomBytes(32).toString("hex");
-  const consumed = await query(
+  const consumed = await withOtpIdentityTransaction("wa-login", phone, (dbQuery) => dbQuery(
     `update public.wa_otp_codes as otp
         set verified = true,
             verify_token = null,
             verify_token_hash = $2,
-            expires_at = now() + interval '10 minutes'
-      where otp.id = $1 and otp.verified = false and otp.expires_at > now() and otp.attempts < 5
+            expires_at = clock_timestamp() + interval '10 minutes'
+      where otp.id = $1 and otp.verified = false and otp.expires_at > clock_timestamp() and otp.attempts < 5
         and otp.purpose = 'login'
         and not exists (
           select 1 from public.wa_otp_codes newer
@@ -1495,7 +1509,7 @@ export async function handleWaOtpVerify(request, response) {
         )
       returning id`,
     [challenge.id, hashToken(verifyToken)],
-  );
+  ));
   if (!consumed.rows[0]) throw errorWithStatus(400, "OTP sudah digunakan. Minta OTP baru.");
   json(response, 200, { verifyToken, phone });
 }
