@@ -643,6 +643,18 @@ test("CP-011 billing handlers exercise reservation, settlement, replay and rollb
       const event=(await fixture.query("select source_payment_id,company_id,sales_document_id,amount::text,currency,payment_method,payment_provider,provider_reference,correlation_id from public.customer_payment_finance_events")).rows;
       assert.deepEqual(event,[{source_payment_id:mp.body.payment.id,company_id:1,sales_document_id:104,amount:"40.00",currency:"IDR",payment_method:"portal_manual",payment_provider:"portal_manual",provider_reference:"cp019d-manual-event",correlation_id:"customer_portal:payment:"+mp.body.payment.id+":payment_confirmed"}]);
       console.log("CP019D_MANUAL_FINANCE_EVENT_ATOMIC_REPLAY_ROLLBACK_PASS");
+      // Source-side cancellation is owned by the paired Finance Owner PR.
+      // Simulate its committed document status here, not an actual refund.
+      await fixture.query("insert into public.sales_documents(id,doc_number,kind,status,invoice_status,payment_status,amount_paid,customer_id,customer_name,total_amount,grand_total,company_id) values(105,'CP020-CANCEL','invoice','cancelled','invoiced','unpaid',0,42,'Fixture owner',100,100,1)");
+      const cancelled=await call(handleCustomerInvoices,{request:{method:"GET"},user:customer,invoiceId:105});
+      assert.equal(cancelled.status,200);
+      assert.equal(cancelled.body.status,"cancelled");
+      assert.equal(cancelled.body.grandTotal,100);
+      assert.equal(cancelled.body.outstanding,0);
+      assert.equal((await reserve("cp020-cancelled-payment","1.00",customer,105)).status,409);
+      const list=await call(handleCustomerInvoices,{request:{method:"GET"},user:customer});
+      assert.equal(list.body.find(i=>i.id===105).status,"cancelled");
+      console.log("CP020_PORTAL_CANCELLED_INVOICE_READ_ONLY_PAYMENT_DENIED_PASS");
     }finally{delete process.env.CUSTOMER_PORTAL_FINANCE_MODE;await fixture.query("drop table public.customer_portal_payment_refunds,public.customer_portal_credit_notes,public.customer_payment_finance_events,public.tax_rules,public.sales_document_lines")}
 
     console.log("CP-019 exact proof, gateway pending, DP and full payment, duplicate approval, rollback, AR reconciliation PASS");

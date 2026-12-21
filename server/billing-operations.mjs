@@ -95,6 +95,7 @@ function mapPayment(row) {
 }
 
 function invoiceStatus(row) {
+  if(row.status==='cancelled')return 'cancelled';
   if (row.payment_status === "paid") return "paid";
   if (row.due_date && new Date(row.due_date).getTime() < Date.now()) return "overdue";
   return row.payment_status === "partial" ? "partial" : "unpaid";
@@ -112,7 +113,8 @@ function mapInvoice(row) {
     amountPaid: Number(row.amount_paid ?? 0),
     creditNoteAmount: Number(row.credit_amount ?? 0),
     netInvoiceAmount: Number(row.grand_total ?? 0)-Number(row.credit_amount ?? 0),
-    outstanding: Math.max(0, Number(row.grand_total ?? 0) - Number(row.credit_amount ?? 0) - Number(row.amount_paid ?? 0)),
+    outstanding: row.status==='cancelled'&&Number(row.amount_paid??0)===0&&Number(row.credit_amount??0)===0?0:Math.max(0, Number(row.grand_total ?? 0) - Number(row.credit_amount ?? 0) - Number(row.amount_paid ?? 0)),
+    reconciliationRequired: row.status==='cancelled'&&(Number(row.amount_paid??0)!==0||Number(row.credit_amount??0)!==0),
     status: invoiceStatus(row),
     paymentStatus: row.payment_status,
     invoiceStatus: row.invoice_status,
@@ -406,6 +408,7 @@ export async function handleCustomerInvoices({ request, response, user, sendJson
     const result = await withTransaction(async (db) => {
       // Lock and authorize the invoice before any payment details can be replayed.
       const invoice = await loadInvoice(invoiceId, user, { db, forUpdate: true });
+      if(invoice.status==='cancelled')fail(409,"Invoice dibatalkan dan tidak dapat dibayar.");
       const requestedMethod = text(body.paymentMethod, "portal_manual");
       await db("select pg_advisory_xact_lock(hashtextextended($1, 0))", [key]);
       const existing = await db(

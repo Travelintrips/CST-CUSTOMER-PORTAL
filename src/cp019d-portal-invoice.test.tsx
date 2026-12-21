@@ -48,4 +48,12 @@ describe("CP019D Customer Portal invoice acceptance (synthetic DOM)",()=>{
     expect(await screen.findByText(/Total bersih:/)).toBeTruthy();
     expect(screen.queryByRole("button",{name:"Ajukan pembayaran"})).toBeNull();
   });
+  it("shows a cancelled invoice without a payment action",async()=>{
+    const cancelled={...invoice,status:"cancelled",paymentStatus:"unpaid",outstanding:0,amountPaid:0,creditNoteAmount:0};
+    vi.stubGlobal("fetch",vi.fn(async(url:string)=>response(url.endsWith("/103")?{...detail,...cancelled,payments:[]}:[cancelled])));
+    mount();fireEvent.click(await screen.findByRole("button",{name:"Lihat detail"}));
+    expect(await screen.findByText("Sisa pembayaran")).toBeTruthy();
+    expect(screen.getAllByText("Dibatalkan").length).toBeGreaterThan(0);
+    expect(screen.queryByRole("button",{name:"Ajukan pembayaran"})).toBeNull();
+  });
 });

@@ -14,6 +14,7 @@ interface InvoiceItem {
   amountPaid?: number;
   creditNoteAmount?: number;
   netInvoiceAmount?: number;
+  reconciliationRequired?: boolean;
   outstanding?: number;
   status: string;
   paymentStatus?: string;
@@ -51,6 +52,7 @@ const STATUS_COLOR: Record<string, string> = {
   paid:    "bg-emerald-100 text-emerald-700",
   overdue: "bg-red-100 text-red-700",
   pending: "bg-yellow-100 text-yellow-700",
+  cancelled: "bg-slate-200 text-slate-700",
 };
 
 const STATUS_LABEL: Record<string, string> = {
@@ -106,7 +108,7 @@ export default function PortalInvoice() {
   if (!authed) return null;
 
   const unpaidTotal = invoices
-    .filter(i => i.status !== "paid")
+    .filter(i => i.status !== "paid" && i.status !== "cancelled")
     .reduce((s, i) => s + (i.outstanding ?? i.amount), 0);
 
   const dateLocale = locale.startsWith("ar") ? "ar-SA" : locale.startsWith("zh") ? "zh-CN" : locale.startsWith("fr") ? "fr-FR" : "id-ID";
@@ -127,7 +129,7 @@ export default function PortalInvoice() {
   }
 
   async function submitPayment() {
-    if (!selected || (selected.outstanding ?? 0) <= 0 || paymentSubmitting || paymentInFlight.current) return;
+    if (!selected || selected.status==="cancelled" || selected.reconciliationRequired || (selected.outstanding ?? 0) <= 0 || paymentSubmitting || paymentInFlight.current) return;
     paymentInFlight.current=true;
     setPaymentSubmitting(true);
     setPaymentMessage("");
@@ -304,6 +306,7 @@ export default function PortalInvoice() {
                 <Badge className={STATUS_COLOR[selected.status] ?? "bg-slate-100 text-slate-600"}>
                   {STATUS_LABEL[selected.status] ?? selected.status}
                 </Badge>
+                {selected.reconciliationRequired && <span className="text-xs text-red-700">Perlu rekonsiliasi Finance; pembayaran dikunci.</span>}
                 {selected.invoiceStatus && (
                   <span className="text-xs text-slate-500">Invoice: {selected.invoiceStatus}</span>
                 )}
@@ -337,7 +340,7 @@ export default function PortalInvoice() {
                 </div>
               )}
 
-              {selected.status !== "paid" && (selected.outstanding ?? 0) > 0 && selected.invoiceStatus === "invoiced" && (
+              {selected.status !== "paid" && selected.status !== "cancelled" && !selected.reconciliationRequired && (selected.outstanding ?? 0) > 0 && selected.invoiceStatus === "invoiced" && (
                 <Button
                   onClick={() => void submitPayment()}
                   disabled={paymentSubmitting}
