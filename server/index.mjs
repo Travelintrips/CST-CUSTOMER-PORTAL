@@ -9,6 +9,7 @@ import {
   closeDatabase,
   databaseConnectionSource,
   databaseEnvironment,
+  pool,
   query,
 } from "./db.mjs";
 import {
@@ -980,12 +981,13 @@ async function handleBootstrap(request, response, url) {
   sendJson(response, 200, await bootstrapResponse(user, url.searchParams.get("returnTo"), customerContext));
 }
 
-async function getAccessibleCompanyIds(user) {
-  const result = await query(
+async function getAccessibleCompanyIds(user, db = query, lock = false) {
+  const result = await db(
     `select company_id
        from public.portal_company_members
       where portal_customer_id = $1
-        and is_active = true`,
+        and is_active = true
+      ${lock ? "order by company_id for share" : ""}`,
     [user.id],
   );
   return result.rows
@@ -1618,9 +1620,9 @@ function serviceItemResponse(row) {
   };
 }
 
-async function getOwnedServiceRequest(user, requestId) {
-  const companyIds = await getAccessibleCompanyIds(user);
-  const result = await query(
+async function getOwnedServiceRequest(user, requestId, db) {
+  const companyIds = await getAccessibleCompanyIds(user, db, true);
+  const result = await db(
     `select id, request_number, request_type, trade_type, order_mode,
             package_id, package_name_snapshot, pricing_mode, status,
             customer_name, customer_email, customer_phone, customer_company,
@@ -1628,14 +1630,14 @@ async function getOwnedServiceRequest(user, requestId) {
        from public.customer_service_requests
       where id = $1
         and ${tenantScopeSql({legacyOwner:"customer_id",emails:["customer_email"],customerParam:2,companyParam:3,emailParam:4})}
-      limit 1`,
+      limit 1 for update`,
     [requestId, user.id, companyIds, user.email],
   );
   return result.rows[0] ?? null;
 }
 
-async function getServiceRequestItems(requestId) {
-  const result = await query(
+async function getServiceRequestItems(requestId, db) {
+  const result = await db(
     `select id, item_type, service_category, sequence_no, title, description,
             form_data, required_documents, is_required, status,
             estimated_price, quoted_price
@@ -1671,7 +1673,37 @@ function serviceRequestResponse(row, items = []) {
   };
 }
 
+// Hold membership and parent-row locks across service-request reads/writes.
+// Publish the HTTP response only once commit succeeds (or a rejected operation is rolled back).
 async function handleCustomerServiceRoutes(request, response, url, user, body = {}) {
+  const client = await pool.connect();
+  const db = client.query.bind(client);
+  let outcome;
+  const reply = {
+    json: (status, value) => { outcome = { status, value }; },
+    error: (status, message) => { outcome = { status, value: { message } }; },
+    empty: (status) => { outcome = { status, empty: true }; },
+  };
+  let handled;
+  try {
+    await db("begin isolation level read committed");
+    handled = await handleCustomerServiceRoutesInTransaction(request, url, user, body, db, reply);
+    if (handled && !outcome) throw Error("Service request response missing");
+    await db(!handled || outcome.status >= 400 ? "rollback" : "commit");
+  } catch (error) {
+    await db("rollback").catch(() => {});
+    throw error;
+  } finally {
+    client.release();
+  }
+  if (handled) {
+    if (outcome.empty) sendEmpty(response, outcome.status);
+    else sendJson(response, outcome.status, outcome.value);
+  }
+  return handled;
+}
+
+async function handleCustomerServiceRoutesInTransaction(request, url, user, body, db, reply) {
   const pathMatch = url.pathname.match(/^\/api\/customer-service-requests\/(\d+)(?:\/(items|submit))?(?:\/(\d+))?$/);
   const trackMatch = url.pathname.match(/^\/api\/customer-service-requests\/by-number\/([^/]+)$/);
   const packageApplyMatch = url.pathname.match(/^\/api\/service-packages\/(\d+)\/apply\/(\d+)$/);
@@ -1679,30 +1711,30 @@ async function handleCustomerServiceRoutes(request, response, url, user, body = 
 
   if (request.method === "GET" && trackMatch) {
     const requestNumber = decodeURIComponent(trackMatch[1]);
-    const companyIds = await getAccessibleCompanyIds(user);
-    const result = await query(
+    const companyIds = await getAccessibleCompanyIds(user, db, true);
+    const result = await db(
       `select id, request_number, trade_type, status, notes, admin_notes,
               created_at, updated_at
          from public.customer_service_requests
         where request_number = $1
           and ${tenantScopeSql({legacyOwner:"customer_id",emails:["customer_email"],customerParam:2,companyParam:3,emailParam:4})}
-        limit 1`,
+        limit 1 for update`,
       [requestNumber, user.id, companyIds, user.email],
     );
     const row = result.rows[0];
     if (!row) {
-      sendError(response, 404, "Service request tidak ditemukan.");
+      reply.error(404, "Service request tidak ditemukan.");
       return true;
     }
-    const items = await getServiceRequestItems(row.id);
-    const documents = await query(
+    const items = await getServiceRequestItems(row.id, db);
+    const documents = await db(
       `select id, file_name, document_type, verification_status
          from public.customer_service_request_documents
         where request_id = $1
         order by created_at, id`,
       [row.id],
     );
-    sendJson(response, 200, {
+    reply.json(200, {
       requestNumber: row.request_number,
       tradeType: row.trade_type,
       status: row.status,
@@ -1727,12 +1759,12 @@ async function handleCustomerServiceRoutes(request, response, url, user, body = 
   }
 
   if (request.method === "GET" && pathMatch && !pathMatch[2]) {
-    const row = await getOwnedServiceRequest(user, requestId);
+    const row = await getOwnedServiceRequest(user, requestId, db);
     if (!row) {
-      sendError(response, 404, "Service request tidak ditemukan.");
+      reply.error(404, "Service request tidak ditemukan.");
       return true;
     }
-    sendJson(response, 200, serviceRequestResponse(row, await getServiceRequestItems(row.id)));
+    reply.json(200, serviceRequestResponse(row, await getServiceRequestItems(row.id, db)));
     return true;
   }
 
@@ -1742,23 +1774,23 @@ async function handleCustomerServiceRoutes(request, response, url, user, body = 
     const tradeType = String(body.tradeType ?? "").trim().toUpperCase();
     const orderMode = String(body.orderMode ?? "ITEM_MANDIRI").trim().toUpperCase();
     if (!customerName || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(customerEmail)) {
-      sendError(response, 400, "Nama dan email customer wajib diisi.");
+      reply.error(400, "Nama dan email customer wajib diisi.");
       return true;
     }
     if (!["EXPORT", "IMPORT", "DOMESTIC"].includes(tradeType)) {
-      sendError(response, 400, "Trade type tidak valid.");
+      reply.error(400, "Trade type tidak valid.");
       return true;
     }
     if (!["ITEM_MANDIRI", "PAKET_BORONGAN"].includes(orderMode)) {
-      sendError(response, 400, "Order mode tidak valid.");
+      reply.error(400, "Order mode tidak valid.");
       return true;
     }
     if (customerEmail !== String(user.email ?? "").trim().toLowerCase()) {
-      sendError(response, 403, "Email service request harus menggunakan email akun yang sedang login.");
+      reply.error(403, "Email service request harus menggunakan email akun yang sedang login.");
       return true;
     }
-    const companyIds = await getAccessibleCompanyIds(user);
-    const result = await query(
+    const companyIds = await getAccessibleCompanyIds(user, db, true);
+    const result = await db(
       `insert into public.customer_service_requests (
          id, request_number, customer_id, customer_name, customer_email,
          customer_phone, customer_company, request_type, trade_type, order_mode,
@@ -1783,7 +1815,7 @@ async function handleCustomerServiceRoutes(request, response, url, user, body = 
         companyIds[0] ?? null,
       ],
     );
-    sendJson(response, 201, {
+    reply.json(201, {
       id: Number(result.rows[0].id),
       requestNumber: result.rows[0].request_number,
     });
@@ -1792,7 +1824,7 @@ async function handleCustomerServiceRoutes(request, response, url, user, body = 
 
   if (request.method === "GET" && url.pathname === "/api/service-packages") {
     const tradeType = String(url.searchParams.get("tradeType") ?? "").trim().toUpperCase();
-    const result = await query(
+    const result = await db(
       `select p.id, p.package_code, p.package_name, p.package_type,
               p.trade_type, p.description, p.pricing_mode, p.icon_emoji,
               i.id as item_id, i.item_type, i.item_title, i.is_required,
@@ -1831,23 +1863,23 @@ async function handleCustomerServiceRoutes(request, response, url, user, body = 
         });
       }
     }
-    sendJson(response, 200, [...packages.values()]);
+    reply.json(200, [...packages.values()]);
     return true;
   }
 
   if (request.method === "POST" && packageApplyMatch) {
     const packageId = Number(packageApplyMatch[1]);
     const targetRequestId = Number(packageApplyMatch[2]);
-    const serviceRequest = await getOwnedServiceRequest(user, targetRequestId);
+    const serviceRequest = await getOwnedServiceRequest(user, targetRequestId, db);
     if (!serviceRequest) {
-      sendError(response, 404, "Service request tidak ditemukan.");
+      reply.error(404, "Service request tidak ditemukan.");
       return true;
     }
     if (!["draft", "revision_requested"].includes(serviceRequest.status)) {
-      sendError(response, 409, "Service request sudah tidak dapat diubah.");
+      reply.error(409, "Service request sudah tidak dapat diubah.");
       return true;
     }
-    const packageResult = await query(
+    const packageResult = await db(
       `select id, package_name, trade_type
          from public.service_packages
         where id = $1 and is_active = true
@@ -1856,17 +1888,17 @@ async function handleCustomerServiceRoutes(request, response, url, user, body = 
     );
     const packageRow = packageResult.rows[0];
     if (!packageRow || String(packageRow.trade_type).toUpperCase() !== String(serviceRequest.trade_type).toUpperCase()) {
-      sendError(response, 400, "Paket tidak sesuai dengan trade type.");
+      reply.error(400, "Paket tidak sesuai dengan trade type.");
       return true;
     }
-    await query(
+    await db(
       `update public.customer_service_requests
           set package_id = $1, package_name_snapshot = $2,
               order_mode = 'PAKET_BORONGAN', updated_at = now()
         where id = $3`,
       [packageId, packageRow.package_name, targetRequestId],
     );
-    const packageItems = await query(
+    const packageItems = await db(
       `select item_type, service_category, item_title, is_required,
               sequence_no, required_documents, description
          from public.service_package_items
@@ -1875,7 +1907,7 @@ async function handleCustomerServiceRoutes(request, response, url, user, body = 
       [packageId],
     );
     for (const item of packageItems.rows) {
-      await query(
+      await db(
         `insert into public.customer_service_request_items (
            request_id, item_type, service_category, sequence_no, title,
            description, required_documents, is_required
@@ -1897,30 +1929,30 @@ async function handleCustomerServiceRoutes(request, response, url, user, body = 
         ],
       );
     }
-    sendJson(response, 200, { items: await getServiceRequestItems(targetRequestId) });
+    reply.json(200, { items: await getServiceRequestItems(targetRequestId, db) });
     return true;
   }
 
   if (pathMatch && pathMatch[2] === "submit" && request.method === "POST") {
-    const serviceRequest = await getOwnedServiceRequest(user, requestId);
+    const serviceRequest = await getOwnedServiceRequest(user, requestId, db);
     if (!serviceRequest) {
-      sendError(response, 404, "Service request tidak ditemukan.");
+      reply.error(404, "Service request tidak ditemukan.");
       return true;
     }
-    const items = await getServiceRequestItems(requestId);
+    const items = await getServiceRequestItems(requestId, db);
     if (!items.length) {
-      sendError(response, 400, "Tambahkan minimal satu item layanan.");
+      reply.error(400, "Tambahkan minimal satu item layanan.");
       return true;
     }
     if (serviceRequest.status === "submitted") {
-      sendJson(response, 200, { ok: true, requestNumber: serviceRequest.request_number, alreadyProcessed: true });
+      reply.json(200, { ok: true, requestNumber: serviceRequest.request_number, alreadyProcessed: true });
       return true;
     }
     if (!["draft", "revision_requested"].includes(serviceRequest.status)) {
-      sendError(response, 409, "Service request sudah dikirim.");
+      reply.error(409, "Service request sudah dikirim.");
       return true;
     }
-    const submitted = await query(
+    const submitted = await db(
       `update public.customer_service_requests
           set status = 'submitted', submitted_at = coalesce(submitted_at, now()), updated_at = now()
         where id = $1 and status in ('draft','revision_requested')
@@ -1928,30 +1960,30 @@ async function handleCustomerServiceRoutes(request, response, url, user, body = 
       [requestId],
     );
     if (!submitted.rows[0]) {
-      sendError(response, 409, "Status service request berubah. Muat ulang sebelum mencoba lagi.");
+      reply.error(409, "Status service request berubah. Muat ulang sebelum mencoba lagi.");
       return true;
     }
-    sendJson(response, 200, { ok: true, requestNumber: submitted.rows[0].request_number });
+    reply.json(200, { ok: true, requestNumber: submitted.rows[0].request_number });
     return true;
   }
 
   if (pathMatch && pathMatch[2] === "items" && request.method === "POST") {
-    const serviceRequest = await getOwnedServiceRequest(user, requestId);
+    const serviceRequest = await getOwnedServiceRequest(user, requestId, db);
     if (!serviceRequest) {
-      sendError(response, 404, "Service request tidak ditemukan.");
+      reply.error(404, "Service request tidak ditemukan.");
       return true;
     }
     if (!["draft", "revision_requested"].includes(serviceRequest.status)) {
-      sendError(response, 409, "Service request sudah tidak dapat diubah.");
+      reply.error(409, "Service request sudah tidak dapat diubah.");
       return true;
     }
     const itemType = String(body.itemType ?? "").trim();
     const title = String(body.title ?? "").trim();
     if (!itemType || !title) {
-      sendError(response, 400, "Jenis dan judul item wajib diisi.");
+      reply.error(400, "Jenis dan judul item wajib diisi.");
       return true;
     }
-    const result = await query(
+    const result = await db(
       `insert into public.customer_service_request_items (
          request_id, item_type, title, description, form_data,
          required_documents, is_required, sequence_no
@@ -1971,43 +2003,43 @@ async function handleCustomerServiceRoutes(request, response, url, user, body = 
         JSON.stringify(body.requiredDocuments ?? []),
       ],
     );
-    sendJson(response, 201, serviceItemResponse(result.rows[0]));
+    reply.json(201, serviceItemResponse(result.rows[0]));
     return true;
   }
 
   if (pathMatch && pathMatch[2] === "items" && pathMatch[3]) {
     const itemId = Number(pathMatch[3]);
-    const serviceRequest = await getOwnedServiceRequest(user, requestId);
+    const serviceRequest = await getOwnedServiceRequest(user, requestId, db);
     if (!serviceRequest) {
-      sendError(response, 404, "Service request tidak ditemukan.");
+      reply.error(404, "Service request tidak ditemukan.");
       return true;
     }
     if (!["draft", "revision_requested"].includes(serviceRequest.status)) {
-      sendError(response, 409, "Service request sudah tidak dapat diubah.");
+      reply.error(409, "Service request sudah tidak dapat diubah.");
       return true;
     }
     if (request.method === "DELETE") {
-      const deleted = await query(
+      const deleted = await db(
         `delete from public.customer_service_request_items
           where id = $1 and request_id = $2 and is_required = false
           returning id`,
         [itemId, requestId],
       );
       if (!deleted.rows[0]) {
-        sendError(response, 409, "Item wajib tidak dapat dihapus atau item layanan tidak ditemukan.");
+        reply.error(409, "Item wajib tidak dapat dihapus atau item layanan tidak ditemukan.");
         return true;
       }
-      sendEmpty(response, 204);
+      reply.empty(204);
       return true;
     }
     if (request.method === "PUT") {
       const itemType = String(body.itemType ?? "").trim();
       const title = String(body.title ?? "").trim();
       if (!itemType || !title) {
-        sendError(response, 400, "Jenis dan judul item wajib diisi.");
+        reply.error(400, "Jenis dan judul item wajib diisi.");
         return true;
       }
-      const result = await query(
+      const result = await db(
         `update public.customer_service_request_items
             set item_type = $1, title = $2, description = $3,
                 form_data = $4::jsonb, required_documents = $5::jsonb,
@@ -2027,10 +2059,10 @@ async function handleCustomerServiceRoutes(request, response, url, user, body = 
         ],
       );
       if (!result.rows[0]) {
-        sendError(response, 404, "Item layanan tidak ditemukan.");
+        reply.error(404, "Item layanan tidak ditemukan.");
         return true;
       }
-      sendJson(response, 200, serviceItemResponse(result.rows[0]));
+      reply.json(200, serviceItemResponse(result.rows[0]));
       return true;
     }
   }
