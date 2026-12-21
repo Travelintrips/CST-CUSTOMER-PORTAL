@@ -240,15 +240,16 @@ async function marketplacePaymentTotals(po, client = query) {
 }
 
 export async function getMarketplacePaylabsState(po, client = query) {
-  const [credentials, methods, latest] = await Promise.all([
+  const [credentials, methods, latest, unresolved] = await Promise.all([
     activeCredentials(client),
     activeMethods(client),
     latestMarketplacePayment(po.id, client),
+    client(`select exists(select 1 from public.mkt_gateway_payments
+      where ref_kind='purchase'::payment_ref_kind and ref_id=$1 and provider='paylabs'::payment_provider
+        and status='pending'::payment_status and (expired_at is null or expired_at > now())) as pending`,[po.id]),
   ]);
 
-  const pending = latest?.status === "pending"
-    && latest?.expired_at
-    && new Date(latest.expired_at).getTime() > Date.now();
+  const pending = Boolean(unresolved.rows[0]?.pending);
 
   return {
     configured: credentials.configured,
@@ -358,7 +359,7 @@ export async function createMarketplacePaylabsLink({ po, request, requestedMetho
           and ref_id=$1
           and provider='paylabs'::payment_provider
           and status='pending'::payment_status
-          and expired_at > now()
+          and (expired_at is null or expired_at > now())
         order by created_at desc,id desc
         limit 1`,
       [po.id],
@@ -367,23 +368,15 @@ export async function createMarketplacePaylabsLink({ po, request, requestedMetho
     if (existing?.payment_url && isTrustedPaylabsPaymentUrl(existing.payment_url)) {
       // Never reuse a pending payment link under a different credential environment.
       // Keep the existing transaction intact for reconciliation; do not create a duplicate charge.
-      if (!paymentCredentialsMatch(existing, [credentials], null)) {
+      if (!paymentCredentialsMatch(existing, [credentials], null) ||
+          !monetaryAmountMatches(existing.amount,paymentAmount) || existing.payment_method !== method.code) {
         fail(409, "Tautan pembayaran sebelumnya memerlukan rekonsiliasi. Hubungi admin sebelum mencoba lagi.");
       }
       await client.query("commit");
       return { reused: true, payment: serializePayment(existing), sandboxMode: credentials.sandboxMode };
     }
 
-    if (existing) {
-      await client.query(
-        `update public.mkt_gateway_payments
-            set status='failed'::payment_status,
-                raw=coalesce(raw,'{}'::jsonb) || '{"reason":"stale_pending_without_url"}'::jsonb,
-                updated_at=now()
-          where id=$1`,
-        [existing.id],
-      );
-    }
+    if (existing) fail(409,"Transaksi Paylabs sebelumnya belum dapat dipastikan. Rekonsiliasi diperlukan sebelum pembayaran baru.");
 
     const merchantTradeNo = shortTradeNo(po.id);
     const inserted = (await client.query(
@@ -466,14 +459,14 @@ export async function createMarketplacePaylabsLink({ po, request, requestedMetho
     } catch (error) {
       await client.query(
         `update public.mkt_gateway_payments
-            set status='failed'::payment_status,
+            set expired_at=null,
                 raw=raw || $2::jsonb,
                 updated_at=now()
           where id=$1`,
-        [inserted.id, JSON.stringify({ reason: "provider_request_failed", message: String(error?.message ?? error).slice(0, 300) })],
+        [inserted.id, JSON.stringify({ reason: "provider_request_outcome_unknown", message: String(error?.message ?? error).slice(0, 300) })],
       );
       await client.query("commit");
-      fail(502, "Paylabs tidak dapat dihubungi. Silakan coba lagi.");
+      fail(502, "Hasil transaksi Paylabs belum diketahui. Jangan lakukan pembayaran ulang sebelum rekonsiliasi.");
     }
 
     const paymentUrl = payload?.url ?? payload?.h5Url ?? payload?.paymentUrl ?? null;
@@ -1305,6 +1298,12 @@ export async function handlePaylabsWebhook({ request, response, body, rawBodyTex
   const client = await pool.connect();
   try {
     await client.query("begin");
+    const reference = (await client.query(`select ref_kind,ref_id from public.mkt_gateway_payments
+      where provider_merchant_trade_no=$1 and provider='paylabs'::payment_provider limit 1`,[merchantTradeNo])).rows[0];
+    if (reference?.ref_kind === "purchase") {
+      await client.query("select pg_advisory_xact_lock($1,$2)",[481516,Number(reference.ref_id)]);
+      await client.query("select id from public.mkt_purchase_orders where id=$1 for update",[reference.ref_id]);
+    }
     const payment = (await client.query(
       `select *
          from public.mkt_gateway_payments
@@ -1320,6 +1319,11 @@ export async function handlePaylabsWebhook({ request, response, body, rawBodyTex
       return true;
     }
 
+    if (!reference || reference.ref_kind !== payment.ref_kind || Number(reference.ref_id) !== Number(payment.ref_id)) {
+      await client.query("rollback");
+      sendJson(response,409,{errCode:"409",errMsg:"Payment reference changed"});
+      return true;
+    }
     if (!paymentCredentialsMatch(payment, verified, text(body?.merchantId))) {
       await client.query("rollback");
       sendJson(response, 422, { errCode: "422", errMsg: "Payment merchant or environment mismatch" });
