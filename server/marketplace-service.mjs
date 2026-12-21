@@ -849,7 +849,7 @@ async function handlePortalAction(request, response, user, pathname, body) {
     response._sendJson(200, { ok: true, data, count:data.length });
     return true;
   }
-  const approval = pathname.match(/^\\/api\\/mkt\\/portal\\/rfqs\\/(\\d+)\\/(approve|reject)$/);
+  const approval = pathname.match(/^\/api\/mkt\/portal\/rfqs\/(\d+)\/(approve|reject)$/);
   if (request.method === "POST" && approval) {
     const rfqId = integer(approval[1], "RFQ");
     await withTransaction(async (db) => {
