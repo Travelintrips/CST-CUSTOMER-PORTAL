@@ -94,7 +94,7 @@ jobs:
     timeout-minutes: 10
     services:
       postgres:
-        image: postgres:16
+        image: postgres:17.6
         env:
           POSTGRES_DB: cp006_fixture
           POSTGRES_USER: cp006_fixture
