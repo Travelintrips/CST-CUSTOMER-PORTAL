@@ -409,6 +409,17 @@ async function loadShipment(shipmentId, user, { client = query, forUpdate = fals
   return result.rows[0];
 }
 
+// All shipment mutations acquire the parent PO before the shipment row.
+// This avoids a deadlock with handover/payment checks and serializes the
+// aggregate receipt and completion gates across sibling shipments.
+async function lockShipmentAndPo(db, shipmentId, user, isAdmin) {
+  const preflight = await loadShipment(shipmentId, user, {client:db,isAdmin});
+  const po = await loadPo(preflight.po_id, user, {client:db,forUpdate:true,isAdmin});
+  const shipment = await loadShipment(shipmentId, user, {client:db,forUpdate:true,isAdmin});
+  if (Number(shipment.po_id) !== Number(po.id)) fail(409,"Shipment telah berubah. Muat ulang sebelum melanjutkan.");
+  return {shipment,po};
+}
+
 function mapShipment(row) {
   return {
     id: Number(row.id),
@@ -813,12 +824,11 @@ async function appendShipmentEvent({ shipmentId, body, request, user, isAdmin })
   if (!targetStatus) fail(400, "Tipe event shipment tidak valid.");
 
   return withTransaction(async (db) => {
-    const preflight = await loadShipment(shipmentId, user, { client: db, isAdmin });
+    const locked = await lockShipmentAndPo(db, shipmentId, user, isAdmin);
     if (["departed", "handed_over"].includes(eventType)) {
-      const po = await loadPo(preflight.po_id, user, { client: db, forUpdate: true, isAdmin });
-      await assertHandoverPaymentSatisfied(po, db);
+      await assertHandoverPaymentSatisfied(locked.po, db);
     }
-    let shipment = await loadShipment(shipmentId, user, { client: db, forUpdate: true, isAdmin });
+    let {shipment} = locked;
     const existing = (await db(
       `select * from public.mkt_po_shipment_events where shipment_id=$1 and idempotency_key=$2 limit 1`,
       [shipment.id, key],
@@ -924,7 +934,7 @@ async function submitPod({ shipmentId, body, request, user, isAdmin }) {
   const file = body?.file;
   let url = text(body.photoUrl ?? body.podUrl ?? body.url);
   return withTransaction(async (db) => {
-    const shipment = await loadShipment(shipmentId, user, { client: db, forUpdate: true, isAdmin });
+    const {shipment} = await lockShipmentAndPo(db, shipmentId, user, isAdmin);
     if (file && typeof file.arrayBuffer === "function") {
       const uploaded = await uploadMarketplacePod({ poId: shipment.po_id, shipmentId: shipment.id, file });
       url = uploaded.path;
@@ -1127,7 +1137,7 @@ async function createGoodsReceipt({ shipmentId, body, request, user, isAdmin }) 
   }
 
   return withTransaction(async (db) => {
-    const shipment = await loadShipment(shipmentId, user, { client: db, forUpdate: true, isAdmin });
+    const {shipment,po} = await lockShipmentAndPo(db, shipmentId, user, isAdmin);
     const existing = (await db(
       `select * from public.mkt_po_goods_receipts where shipment_id=$1 and idempotency_key=$2 limit 1`,
       [shipment.id, key],
@@ -1147,9 +1157,6 @@ async function createGoodsReceipt({ shipmentId, body, request, user, isAdmin }) 
       if (!matches) fail(409, "Idempotency-Key sudah digunakan untuk penerimaan yang berbeda.");
       return { alreadyProcessed: true, receipt };
     }
-    // Serialize receipts across shipments on the same PO before writing any
-    // quantity or evaluating the shared due-date/completion gates.
-    const po = await loadPo(shipment.po_id, user, {client:db,forUpdate:true,isAdmin});
     if (["completed","closed","cancelled","vendor_rejected"].includes(po.status)) {
       fail(409,"Purchase Order tidak dapat menerima goods receipt pada status ini.");
     }
