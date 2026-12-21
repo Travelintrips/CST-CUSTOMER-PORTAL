@@ -119,6 +119,12 @@ jobs:
       - run: node --test scripts/tests/distributed-rate-limit.postgres-test.mjs
         env:
           CP006_ISOLATED_DB: "1"
+      - run: node --test scripts/tests/billing-lifecycle.postgres-test.mjs
+        env:
+          CP006_ISOLATED_DB: "1"
+          APP_ENV: test
+          NODE_ENV: test
+          SUPABASE_DATABASE_URL_DEV: postgresql://cp006_fixture:cp006-fixture-password@127.0.0.1:55432/cp006_fixture
       - run: node --test scripts/tests/tenant-scope.postgres-test.mjs
         env:
           CP006_ISOLATED_DB: "1"
