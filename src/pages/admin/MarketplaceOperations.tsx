@@ -421,25 +421,28 @@ export function MarketplaceOperationsTab() {
   };
 
   const verifyPayment = () => {
-    if (!selectedPo) return;
+    if (!selectedPo || !payment?.proofId || payment.proofReviewStatus !== "submitted" || payment.poId !== selectedPo.id) return;
+    const proofId = payment.proofId;
     void run(async () => {
       await api<PaymentView>(`/api/mkt/admin/purchase-orders/${selectedPo.id}/payment/verify`, {
         method: "POST",
-        body: JSON.stringify({}),
+        body: JSON.stringify({ proofId }),
       });
       await selectPo(selectedPo);
     }, "Pembayaran diverifikasi");
   };
 
   const rejectPayment = () => {
-    if (!selectedPo || !paymentRejectReason.trim()) {
+    if (!selectedPo || !payment?.proofId || payment.proofReviewStatus !== "submitted" || payment.poId !== selectedPo.id) return;
+    const proofId = payment.proofId;
+    if (!paymentRejectReason.trim()) {
       toast({ title: "Isi alasan penolakan bukti pembayaran", variant: "destructive" });
       return;
     }
     void run(async () => {
       await api<PaymentView>(`/api/mkt/admin/purchase-orders/${selectedPo.id}/payment/reject`, {
         method: "POST",
-        body: JSON.stringify({ reason: paymentRejectReason.trim() }),
+        body: JSON.stringify({ proofId, reason: paymentRejectReason.trim() }),
       });
       setPaymentRejectReason("");
       await selectPo(selectedPo);
