@@ -677,6 +677,19 @@ async function submitRfq(user, rfqId, action) {
       return { status: "cancelled" };
     }
     if (rfq.status !== "draft") fail(409, "RFQ hanya dapat dikirim dari status draft.");
+    const pending = (await db("select id from public.mkt_rfq_approvals where rfq_id=$1 and status='pending' limit 1 for update", [rfq.id])).rows[0];
+    if (pending) {
+      if (rfq.approval_status !== "pending") fail(409, "Status approval RFQ tidak konsisten.");
+      return { status: "draft", approvalStatus: "pending", needsApproval: true };
+    }
+    if (rfq.approval_status === "pending") fail(409, "Record approval pending tidak tersedia.");
+    // Shared Phase 2F contract: buyer level >=2 requires an L1 company approver.
+    if (rfq.company_id != null && Number(rfq.buyer_approval_level ?? 0) >= 2) {
+      await db("insert into public.mkt_rfq_approvals(rfq_id,approver_level,status) values($1,1,'pending')", [rfq.id]);
+      await db("update public.mkt_rfqs set approval_status='pending',approval_requested_at=now(),approval_resolved_at=null,updated_at=now() where id=$1", [rfq.id]);
+      await writeEvent(db, {rfqId:rfq.id,user,actorType:"customer",action:"rfq_approval_requested",newValue:{approvalStatus:"pending"},description:"RFQ menunggu approval perusahaan"});
+      return {status:"draft",approvalStatus:"pending",needsApproval:true};
+    }
     await transitionRfq(db, rfq, "submitted", user, "RFQ dikirim customer", { actorType: "customer" });
     await notifyAdmins(db, {
       eventKey: `rfq-${rfq.id}-submitted`,
@@ -811,34 +824,57 @@ async function handlePortalAction(request, response, user, pathname, body) {
     return true;
   }
   if (request.method === "GET" && pathname === "/api/mkt/portal/rfqs/pending-approvals") {
-    const companyIds = await accessibleCompanyIds(user);
     const result = await query(
-      `select r.id, r.rfq_number, r.buyer_name, r.buyer_company, r.status, r.approval_status,
-              r.proposed_quote_id, r.created_at, a.id as approval_id, a.approver_level
+      `select r.*, a.id as approval_id,a.approver_level,a.requested_at
          from public.mkt_rfqs r join public.mkt_rfq_approvals a on a.rfq_id=r.id and a.status='pending'
-        where ${ownerSql("r")} order by a.requested_at desc`,
-      [user.id, user.email, companyIds],
+        where r.status='draft' and r.approval_status='pending'
+          and exists (
+            select 1 from public.portal_company_members m
+             where m.portal_customer_id=$1 and m.company_id=r.company_id and m.is_active=true
+               and m.buyer_role in ('procurement','finance','admin')
+               and a.approver_level>=1
+               and (a.approver_level=1 or m.approval_level>=a.approver_level)
+               and (a.approver_member_id is null or a.approver_member_id=m.id)
+          )
+        order by a.requested_at desc,a.id desc`,
+      [user.id],
     );
-    response._sendJson(200, { ok: true, data: result.rows });
+    const data = result.rows.map(r=>({
+      rfqId:Number(r.id),rfqNumber:r.rfq_number,rfqStatus:r.status,approvalStatus:r.approval_status,
+      approvalRequestedAt:r.approval_requested_at,buyerName:r.buyer_name,buyerEmail:r.buyer_email,
+      buyerCompany:r.buyer_company,buyerRole:r.buyer_role,buyerDepartment:r.buyer_department,
+      buyerApprovalLevel:r.buyer_approval_level,notes:r.notes,requiredDeliveryDate:r.required_delivery_date,
+      createdAt:r.created_at,pendingApproval:{id:Number(r.approval_id),approverLevel:Number(r.approver_level),status:"pending",requestedAt:r.requested_at},
+    }));
+    response._sendJson(200, { ok: true, data, count:data.length });
     return true;
   }
-  const approval = pathname.match(/^\/api\/mkt\/portal\/rfqs\/(\d+)\/(approve|reject)$/);
+  const approval = pathname.match(/^\\/api\\/mkt\\/portal\\/rfqs\\/(\\d+)\\/(approve|reject)$/);
   if (request.method === "POST" && approval) {
     const rfqId = integer(approval[1], "RFQ");
-    const companyIds = await accessibleCompanyIds(user);
-    const member = (await query(
-      `select m.* from public.portal_company_members m where m.portal_customer_id=$1 and m.is_active=true and m.company_id=any($2::int[]) limit 1`,
-      [user.id, companyIds],
-    )).rows[0];
-    if (!member) fail(403, "Anda tidak memiliki hak approval perusahaan.");
     await withTransaction(async (db) => {
       const rfq = await loadOwnedRfq(rfqId, user, { client: db, forUpdate: true });
-      const approvalRow = (await db("select * from public.mkt_rfq_approvals where rfq_id=$1 and status='pending' order by requested_at desc limit 1 for update", [rfq.id])).rows[0];
-      if (!approvalRow) fail(409, "Tidak ada approval pending.");
+      if (rfq.company_id == null) fail(403, "RFQ tidak memiliki perusahaan approver.");
+      if (rfq.status !== "draft" || rfq.approval_status !== "pending") fail(409, "RFQ tidak menunggu approval perusahaan.");
+      const pending = (await db("select * from public.mkt_rfq_approvals where rfq_id=$1 and status='pending' order by requested_at desc,id desc limit 2 for update", [rfq.id])).rows;
+      if (pending.length !== 1) fail(409, "Record approval pending tidak tersedia atau tidak konsisten.");
+      const approvalRow = pending[0];
+      const member = (await db(
+        `select m.id from public.portal_company_members m
+          where m.portal_customer_id=$1 and m.company_id=$2 and m.is_active=true
+            and m.buyer_role in ('procurement','finance','admin')
+            and $3::int>=1 and ($3::int=1 or m.approval_level >= $3::int)
+            and ($4::int is null or m.id=$4::int)
+          limit 1 for share`,
+        [user.id,rfq.company_id,approvalRow.approver_level,approvalRow.approver_member_id],
+      )).rows[0];
+      if (!member) fail(403, "Anda tidak memiliki hak approval perusahaan.");
       const status = approval[2] === "approve" ? "approved" : "rejected";
-      await db("update public.mkt_rfq_approvals set status=$1, responded_at=now(), response_notes=$2, responder_member_id=$3 where id=$4", [status, text(body.notes), member.id, approvalRow.id]);
-      await db("update public.mkt_rfqs set approval_status=$1, approval_resolved_at=now(), updated_at=now() where id=$2", [status, rfq.id]);
-      await writeEvent(db, { rfqId: rfq.id, user, actorType: "customer_approver", action: `rfq_approval_${status}`, oldValue: { approvalStatus: "pending" }, newValue: { approvalStatus: status }, description: text(body.notes) || `Approval ${status}` });
+      const decided = await db("update public.mkt_rfq_approvals set status=$1, responded_at=now(), response_notes=$2, responder_member_id=$3, approver_member_id=$3 where id=$4 and status='pending'", [status, text(body.notes), member.id, approvalRow.id]);
+      if (decided.rowCount !== 1) fail(409, "Approval sudah diproses.");
+      const updated = await db("update public.mkt_rfqs set approval_status=$1, status=case when $1='approved' then 'submitted'::mkt_rfq_status else 'draft'::mkt_rfq_status end, approval_resolved_at=now(), updated_at=now() where id=$2 and status='draft' and approval_status='pending'", [status, rfq.id]);
+      if (updated.rowCount !== 1) fail(409, "Status RFQ sudah berubah.");
+      await writeEvent(db, { rfqId: rfq.id, user, actorType: "customer_approver", action: `rfq_approval_${status}`, oldValue: { approvalStatus: "pending" }, newValue: { approvalStatus: status, approvalId:approvalRow.id, responderMemberId:member.id }, description: text(body.notes) || `Approval ${status}` });
     });
     response._sendJson(200, { ok: true, status: approval[2] === "approve" ? "approved" : "rejected" });
     return true;
