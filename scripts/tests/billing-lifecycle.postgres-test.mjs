@@ -20,16 +20,37 @@ test("CP-011 billing handlers exercise reservation, settlement, replay and rollb
   await fixture.connect();
   try {
     assert.deepEqual((await fixture.query("select current_database() as name,current_user as owner")).rows[0],{name:"cp006_fixture",owner:"cp006_fixture"});
-    for (const name of ["sales_documents","payments","activity_logs","portal_customers","portal_company_members","portal_customer_notifications","portal_customer_profiles","customer_verification_documents"]) {
+    for (const name of ["sales_documents","payments","activity_logs","portal_customers","portal_company_members","portal_customer_notifications","portal_customer_profiles","customer_verification_documents","mkt_rfqs","mkt_rfq_lines","mkt_rfq_approvals","mkt_purchase_orders","logistic_orders","logistic_order_items","mkt_gateway_payments"]) {
       assert.equal((await fixture.query("select to_regclass($1) as existing",["public."+name])).rows[0].existing,null);
     }
-    for (const name of ["payment_status","sales_payment_status"]) {
+    for (const name of ["payment_status","sales_payment_status","payment_ref_kind","payment_provider"]) {
       assert.equal((await fixture.query("select to_regtype($1) as existing",["public."+name])).rows[0].existing,null);
     }
     await fixture.query(`
       begin;
       create type public.payment_status as enum ('pending','paid','expired','cancelled','failed');
       create type public.sales_payment_status as enum ('unpaid','partial','paid');
+      create type public.payment_ref_kind as enum ('logistic');
+      create type public.payment_provider as enum ('paylabs');
+      create table public.mkt_rfqs(id int primary key,rfq_number text,status text,company_id int,portal_customer_id int,buyer_email text,created_at timestamptz default now());
+      create table public.mkt_rfq_lines(id int primary key,rfq_id int,vendor_catalog_item_id int,item_name text,item_description text,item_unit text,requested_qty numeric,target_price_per_unit numeric,notes text,sort_order int);
+      create table public.mkt_rfq_approvals(id int primary key,rfq_id int,approver_level int,status text,requested_at timestamptz,responded_at timestamptz,response_notes text);
+      create table public.mkt_purchase_orders(id int primary key,rfq_id int,grand_total numeric);
+      insert into public.mkt_rfqs(id,rfq_number,status,company_id,portal_customer_id,buyer_email) values
+        (701,'RFQ-A','draft',7,42,'a@example.invalid'),
+        (702,'RFQ-B','draft',8,42,'a@example.invalid'),
+        (703,'RFQ-PERSONAL','draft',null,null,'a@example.invalid'),
+        (704,'RFQ-OTHER-OWNER','draft',null,43,'a@example.invalid');
+      create table public.logistic_orders(id int primary key,order_number text,portal_customer_id int,company_id int,email text,
+        customer_quote_status text,customer_confirm_status text,customer_confirmed_at timestamptz,admin_approval_status text,operational_status text,
+        quote_notes text,updated_at timestamptz,final_selling_price numeric,final_price numeric,approved_quote_id int,payment_status text,payment_proof_url text);
+      create table public.logistic_order_items(id int primary key,order_id int,category text,service_name text,calculator_type text,input_data jsonb,calculation_result jsonb,subtotal numeric,created_at timestamptz,item_source text,vendor_catalog_item_id int,vendor_id int,service_type text,price_snapshot jsonb,calculation_input jsonb);
+      create table public.mkt_gateway_payments(id int primary key,ref_kind public.payment_ref_kind,ref_id int,provider public.payment_provider,status public.payment_status);
+      insert into public.logistic_orders(id,order_number,portal_customer_id,company_id,email,customer_quote_status,final_selling_price,approved_quote_id,payment_status) values
+        (601,'LOG-A',42,7,'a@example.invalid','pending_customer_approval',100,1,'pending'),
+        (602,'LOG-PAY',42,7,'a@example.invalid','approved',100,2,'pending'),
+        (603,'LOG-B',42,8,'a@example.invalid','pending_customer_approval',100,3,'pending');
+      insert into public.mkt_gateway_payments values(1,'logistic',602,'paylabs','pending');
       create table public.sales_documents (
         id int primary key, doc_number text, kind text, status text, invoice_status text,
         payment_status public.sales_payment_status, amount_paid numeric(14,2),
@@ -227,7 +248,35 @@ test("CP-011 billing handlers exercise reservation, settlement, replay and rollb
       assert.equal((await remove(id,aToken)).status,404);
     }
     assert.equal((await fixture.query("select count(*)::int n from public.customer_verification_documents")).rows[0].n,5);
+    // CP-015: legacy RFQ routes and logistics transitions, without gateway/storage calls.
+    const rfqs="/api/mkt/portal/rfqs";
+    const rfqList=await http(rfqs,{jwt:aToken});
+    assert.equal(rfqList.status,200);
+    assert.deepEqual(rfqList.body.data.map(row=>row.rfqId).sort((a,b)=>a-b),[701,703]);
+    assert.equal((await http(rfqs+"/701",{jwt:aToken})).status,200);
+    assert.equal((await http(rfqs+"/702",{jwt:aToken})).status,404);
+    assert.equal((await http(rfqs+"/704",{jwt:aToken})).status,404);
+    assert.equal((await http(rfqs+"/702/cancel",{jwt:aToken,method:"POST",body:{}})).status,404);
+    assert.equal((await http(rfqs+"/702",{jwt:bToken})).status,200);
+    const logistics="/api/logistic/orders";
+    const quote=(jwt,number,approved,note)=>http(logistics+"/"+number+"/quote-response",{jwt,method:"POST",body:{approved,note}});
+    assert.equal((await quote(aToken,"LOG-B",true)).status,404);
+    const quoteRace=await Promise.all([quote(aToken,"LOG-A",true),quote(aToken,"LOG-A",false,"fixture revision")]);
+    assert.deepEqual(quoteRace.map(result=>result.status).sort(),[200,409]);
+    const finalQuote=(await fixture.query("select customer_quote_status from public.logistic_orders where id=601")).rows[0].customer_quote_status;
+    assert.ok(["approved","revision_requested"].includes(finalQuote));
+    assert.equal((await quote(aToken,"LOG-A",true)).status,409);
+    const proof=(path)=>http(logistics+"/LOG-PAY/payment-proof",{jwt:aToken,method:"PATCH",body:{proofUrl:path}});
+    for(const path of ["customers/43/company-7/documents/order-documents/a.pdf","customers/42/company-8/documents/order-documents/a.pdf","customers/42/company-7/documents/ktp/a.pdf"]){
+      assert.equal((await proof(path)).status,400);
+    }
+    assert.equal((await proof("customers/42/company-7/documents/order-documents/a.pdf")).status,409);
+    assert.deepEqual((await fixture.query("select status from public.mkt_gateway_payments where id=1")).rows[0],{status:"pending"});
+    assert.deepEqual((await fixture.query("select payment_status,payment_proof_url from public.logistic_orders where id=602")).rows[0],{payment_status:"pending",payment_proof_url:null});
     await fixture.query("update public.portal_company_members set is_active=false where portal_customer_id=43");
+    assert.equal((await http(rfqs+"/702",{jwt:bToken})).status,404);
+    assert.equal((await quote(bToken,"LOG-B",true)).status,404);
+    console.log("CP-015 RFQ isolation, logistic quote race and gateway preservation PASS");
     assert.equal((await signed(502,bToken)).status,404);
     assert.equal((await remove(502,bToken)).status,404);
     const revoked=await http(invoices,{jwt:bToken});
@@ -249,7 +298,7 @@ test("CP-011 billing handlers exercise reservation, settlement, replay and rollb
       if(runtime.exitCode===null && runtime.signalCode===null) {runtime.kill("SIGKILL"); await runtimeExited;}
     }
     if (closeDatabase) await closeDatabase();
-    if (created) await fixture.query("drop table public.customer_verification_documents,public.portal_customer_profiles,public.portal_customer_notifications,public.activity_logs,public.payments,public.sales_documents,public.portal_company_members,public.portal_customers; drop type public.payment_status,public.sales_payment_status");
+    if (created) await fixture.query("drop table public.mkt_gateway_payments,public.logistic_order_items,public.logistic_orders,public.mkt_purchase_orders,public.mkt_rfq_approvals,public.mkt_rfq_lines,public.mkt_rfqs,public.customer_verification_documents,public.portal_customer_profiles,public.portal_customer_notifications,public.activity_logs,public.payments,public.sales_documents,public.portal_company_members,public.portal_customers; drop type public.payment_status,public.sales_payment_status,public.payment_ref_kind,public.payment_provider");
     await fixture.end();
   }
 });
