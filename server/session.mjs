@@ -1,9 +1,9 @@
+import { isIsolatedTestAuthEnabled } from "./portal-security-contract.mjs";
 import crypto from "node:crypto";
 
 const COOKIE_NAME = "portal_session";
 const HINT_COOKIE_NAME = "portal_session_hint";
 const SESSION_TTL_SECONDS = 60 * 60 * 24 * 7;
-const DEV_TOKEN_FALLBACK_SECRET = "cst-dev-portal-fallback-2025";
 
 function encode(value) {
   return Buffer.from(value).toString("base64url");
@@ -28,7 +28,7 @@ function isProduction() {
 }
 
 function devSecret() {
-  return process.env.DEV_PORTAL_SECRET ?? (isProduction() ? "" : DEV_TOKEN_FALLBACK_SECRET);
+  return isIsolatedTestAuthEnabled() ? (process.env.DEV_PORTAL_SECRET ?? "") : "";
 }
 
 function hmacHex(value, key) {
@@ -85,7 +85,7 @@ export function createSession(user) {
 }
 
 export function verifySession(token) {
-  if (!token) return null;
+  if (typeof token !== "string" || token.split(".").length !== 3) return null;
   if (token.startsWith("devportal.")) {
     if (isProduction() || !devSecret()) return null;
     const [, payload, signature] = token.split(".");
@@ -93,7 +93,7 @@ export function verifySession(token) {
     try {
       const data = decodeJson(payload);
       if (!Number.isInteger(Number(data.id)) || !data.email || !data.role) return null;
-      if (data.exp && data.exp < Date.now()) return null;
+      if (!Number.isFinite(data.exp) || data.exp <= Date.now()) return null;
       return { id: Number(data.id), email: data.email, role: data.role, tokenFamily: "devportal" };
     } catch {
       return null;
@@ -107,8 +107,15 @@ export function verifySession(token) {
     const headerData = decodeJson(header);
     const data = decodeJson(payload);
     if (headerData.alg !== "HS256" || data.iss !== "cst-portal") return null;
-    if (!Number.isInteger(Number(data.customerId)) || !data.email || !data.role) return null;
-    if (!data.exp || data.exp <= Math.floor(Date.now() / 1000)) return null;
+    const now = Math.floor(Date.now() / 1000);
+    if (!Number.isSafeInteger(data.customerId) || data.customerId <= 0 ||
+        data.sub !== String(data.customerId) ||
+        typeof data.email !== "string" || !data.email.trim() ||
+        typeof data.role !== "string" || !data.role.trim()) return null;
+    if (!Number.isSafeInteger(data.av) || data.av < 0) return null;
+    if (!Number.isSafeInteger(data.iat) || !Number.isSafeInteger(data.exp) ||
+        data.iat > now || data.exp <= now || data.exp <= data.iat ||
+        data.exp - data.iat > SESSION_TTL_SECONDS) return null;
     return {
       id: Number(data.customerId),
       email: data.email,
@@ -122,12 +129,12 @@ export function verifySession(token) {
 }
 
 export function parseCookies(request) {
-  const cookies = {};
+  const cookies = Object.create(null);
   for (const part of request.headers.cookie?.split(";") ?? []) {
     const index = part.indexOf("=");
     if (index < 0) continue;
     const key = part.slice(0, index).trim();
-    cookies[key] = decodeURIComponent(part.slice(index + 1).trim());
+    try { cookies[key] = decodeURIComponent(part.slice(index + 1).trim()); } catch { /* ignore malformed cookie */ }
   }
   return cookies;
 }

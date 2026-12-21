@@ -1,4 +1,5 @@
 import { pool, query } from "./db.mjs";
+import { validCustomerDocumentPath } from "./document-upload-security.mjs";
 import {
   deleteDocumentObject,
   documentType,
@@ -748,6 +749,34 @@ async function getVerificationState(user) {
   };
 }
 
+// Verification documents are personal to the profile owner, not company-shared.
+// Reject mismapped legacy object keys before signing or deleting storage objects.
+async function verificationObjectAllowed(user, path) {
+  if (typeof path !== "string") return false;
+  const parts = path.split("/");
+  if (parts.length !== 6 || !["ktp", "legalitas", "sim", "stnk"].includes(parts[4])) return false;
+  const memberships = await query(
+    "select company_id from public.portal_company_members where portal_customer_id = $1 and is_active = true",
+    [user.id],
+  );
+  return validCustomerDocumentPath(path, {
+    customerId: Number(user.id),
+    companyIds: memberships.rows.map(row => Number(row.company_id)),
+  });
+}
+
+async function cleanPreviousVerificationObject(user, path) {
+  try {
+    if (!await verificationObjectAllowed(user, path)) {
+      console.warn("[customer-portal-api] skipped mismapped verification object cleanup");
+      return;
+    }
+    await deleteDocumentObject(path);
+  } catch {
+    console.warn("[customer-portal-api] previous verification object cleanup failed");
+  }
+}
+
 async function handleVerification(ctx) {
   const { request, response, url } = ctx;
   if (request.method === "GET" && url.pathname === "/api/customer-verification") {
@@ -777,7 +806,9 @@ async function handleVerification(ctx) {
         where d.id = $1 and p.customer_id = $2`,
       [Number(docMatch[1]), ctx.user.id],
     );
-    if (!result.rows[0]) return adminError(ctx, 404, "Dokumen tidak ditemukan.");
+    if (!result.rows[0] || !await verificationObjectAllowed(ctx.user, result.rows[0].file_url)) {
+      return adminError(ctx, 404, "Dokumen tidak ditemukan.");
+    }
     const urlValue = await signedDocumentUrl(result.rows[0].file_url);
     ctx.sendJson(response, 200, { url: urlValue });
     return;
@@ -794,7 +825,9 @@ async function handleVerification(ctx) {
           where d.id = $1 and p.customer_id = $2`,
         [documentId, ctx.user.id],
       );
-      if (!result.rows[0]) return adminError(ctx, 404, "Dokumen tidak ditemukan.");
+      if (!result.rows[0] || !await verificationObjectAllowed(ctx.user, result.rows[0].file_url)) {
+        return adminError(ctx, 404, "Dokumen tidak ditemukan.");
+      }
       await deleteDocumentObject(result.rows[0].file_url);
       await query("delete from public.customer_verification_documents where id = $1", [documentId]);
       ctx.sendEmpty(response, 204);
@@ -895,9 +928,7 @@ async function handleVerification(ctx) {
     }
 
     if (existing?.file_url && existing.file_url !== uploaded.path) {
-      await deleteDocumentObject(existing.file_url).catch((error) => {
-        console.warn("[customer-portal-api] old document cleanup failed", error?.message ?? error);
-      });
+      await cleanPreviousVerificationObject(ctx.user, existing.file_url);
     }
     const signedUrl = await signedDocumentUrl(uploaded.path);
     ctx.sendJson(response, 200, {
@@ -989,9 +1020,7 @@ async function handleDocumentUpload(ctx) {
     throw error;
   }
   if (existing.rows[0]?.file_url && existing.rows[0].file_url !== uploaded.path) {
-    await deleteDocumentObject(existing.rows[0].file_url).catch((error) => {
-      console.warn("[customer-portal-api] old onboarding document cleanup failed", error?.message ?? error);
-    });
+    await cleanPreviousVerificationObject(ctx.user, existing.rows[0].file_url);
   }
   ctx.sendJson(ctx.response, 200, {
     ok: true,
@@ -2465,14 +2494,13 @@ async function handleServiceOperations(ctx) {
         purpose: "ocean_vendor_rate",
       });
       const vendorFormUrl = `/ocean-freight-vendor-form/${token}`;
-      await query(
+      const changed = await query(
         `update public.ocean_freight_orders
-            set status=case when status in ('draft','submitted') then 'waiting_rate' else status end,
-                tracking_status=case when tracking_status in ('draft','submitted') then 'waiting_rate' else tracking_status end,
-                updated_at=now()
-          where id=$1`,
+            set status='waiting_rate', tracking_status='waiting_rate', updated_at=now()
+          where id=$1 and status in ('draft','submitted','waiting_rate')`,
         [row.id],
       );
+      if (changed.rowCount !== 1) return adminError(ctx, 409, "Status order tidak mengizinkan permintaan rate baru.");
       ctx.sendJson(response, 200, { ok: true, action, status: "waiting_rate", vendorFormUrl, service: row.service_key, id: row.id });
       return;
     }

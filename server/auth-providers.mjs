@@ -2,19 +2,21 @@ import crypto from "node:crypto";
 import bcrypt from "bcryptjs";
 import nodemailer from "nodemailer";
 import { pool, query } from "./db.mjs";
+import { createDistributedRateLimiter, trustedRateLimitPeer } from "./distributed-rate-limit.mjs";
 import { createSession, sessionCookies } from "./session.mjs";
-import { resolveCustomerPortalFonnteToken } from "./fonnte-config.mjs";
+import { isIsolatedTestAuthEnabled } from "./portal-security-contract.mjs";
+import { customerPortalFonnteConfigured, resolveCustomerPortalFonnteToken } from "./fonnte-config.mjs";
 
 const APP_ENV = process.env.APP_ENV ?? process.env.NODE_ENV ?? "development";
 const IS_PRODUCTION =
   APP_ENV === "production" ||
   process.env.NODE_ENV === "production" ||
   process.env.REPLIT_DEPLOYMENT === "1";
-const SAFE_DEV_AUTH = !IS_PRODUCTION && process.env.REPLIT_DEPLOYMENT !== "1";
+const SAFE_DEV_AUTH = isIsolatedTestAuthEnabled();
 const OTP_TTL_MS = 10 * 60 * 1000;
 const WA_OTP_TTL_MS = 5 * 60 * 1000;
 const OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
-const rateBuckets = new Map();
+const consumeRateLimit = createDistributedRateLimiter({ query });
 
 const CUSTOMER_RETURN_PREFIXES = [
   "/login", "/register", "/dashboard", "/vendor-dashboard", "/orders", "/admin",
@@ -46,6 +48,15 @@ async function withTransaction(work) {
   } finally {
     client.release();
   }
+}
+
+// A shared, transaction-scoped lock orders issue and consume for one normalized identity.
+async function withOtpIdentityTransaction(channel, identity, work) {
+  return withTransaction(async (dbQuery) => {
+    await dbQuery("set transaction isolation level read committed");
+    await dbQuery("select pg_advisory_xact_lock(hashtextextended($1::text, 0))", [`customer-portal-otp:${channel}:${identity}`]);
+    return work(dbQuery);
+  });
 }
 
 function oauthError(statusCode, message, code, details = {}) {
@@ -82,42 +93,13 @@ async function readJson(request) {
 }
 
 function requestIp(request) {
-  const forwarded = request.headers["x-forwarded-for"];
-  return String(Array.isArray(forwarded) ? forwarded[0] : forwarded ?? request.socket.remoteAddress ?? "unknown")
-    .split(",")[0]
-    .trim()
-    .slice(0, 128);
+  return trustedRateLimitPeer(request);
 }
 
-let rateLimitOperations = 0;
-
-function pruneExpiredRateBuckets(now) {
-  for (const [bucketKey, bucket] of rateBuckets) {
-    if (bucket.resetAt <= now) rateBuckets.delete(bucketKey);
-  }
-  while (rateBuckets.size > 10000) {
-    const oldestKey = rateBuckets.keys().next().value;
-    if (oldestKey == null) break;
-    rateBuckets.delete(oldestKey);
-  }
-}
-
-function enforceRateLimit(key, max, windowMs) {
-  const now = Date.now();
-  rateLimitOperations += 1;
-  if (rateBuckets.size > 10000 || rateLimitOperations % 250 === 0) {
-    pruneExpiredRateBuckets(now);
-  }
-  const current = rateBuckets.get(key);
-  if (!current || current.resetAt <= now) {
-    rateBuckets.delete(key);
-    rateBuckets.set(key, { count: 1, resetAt: now + windowMs });
-    return;
-  }
-  if (current.count >= max) {
+async function enforceRateLimit(key, max, windowMs) {
+  if (!await consumeRateLimit(key, max, windowMs)) {
     throw errorWithStatus(429, "Terlalu banyak percobaan. Coba lagi nanti.");
   }
-  current.count += 1;
 }
 
 function hashToken(value) {
@@ -456,9 +438,9 @@ export async function handleSignup(request, response) {
   const email = normalizedEmail(body.email);
   const phone = normalizePhone(body.phone);
   const ip = requestIp(request);
-  enforceRateLimit(`signup:ip:${ip}`, 10, 60 * 60 * 1000);
-  if (email) enforceRateLimit(`signup:email:${email}`, 3, 60 * 60 * 1000);
-  if (phone) enforceRateLimit(`signup:phone:${phone}`, 3, 60 * 60 * 1000);
+  await enforceRateLimit(`signup:ip:${ip}`, 10, 60 * 60 * 1000);
+  if (email) await enforceRateLimit(`signup:email:${email}`, 3, 60 * 60 * 1000);
+  if (phone) await enforceRateLimit(`signup:phone:${phone}`, 3, 60 * 60 * 1000);
   const password = typeof body.password === "string" ? body.password : "";
   const role = body.role === "vendor" ? "vendor" : "customer";
   const customerType = role === "customer" && ["individual", "company"].includes(body.customerType)
@@ -1009,24 +991,7 @@ export async function authCapabilities() {
     runtimeGoogleEnv.clientId && runtimeGoogleEnv.clientSecret && runtimeGoogleEnv.redirectBaseUrl,
   );
   const googleConfigSource = googleConfig.source ?? "unconfigured";
-  const googleSecretDiagnostics = {
-    masked: runtimeGoogleEnv.clientSecret.includes("*"),
-    quoted: /^["'`].*["'`]$/.test(String(process.env.GOOGLE_CLIENT_SECRET ?? "").trim()),
-    prefixOk: runtimeGoogleEnv.clientSecret.startsWith("GOCSPX-"),
-    lengthOk: runtimeGoogleEnv.clientSecret.length >= 30,
-    latestGcpSecretMatch: runtimeGoogleEnv.clientSecret.endsWith("imFb"),
-    staleDatabaseSecretMatch: runtimeGoogleEnv.clientSecret.endsWith("kdnV"),
-    clientIdMatchesWebClient1:
-      runtimeGoogleEnv.clientId === "751551151000-fqrgt8si0pgnchqkn3pfo6nmqienv38f.apps.googleusercontent.com",
-    redirectMatchesProduction: (() => {
-      try {
-        return normalizeGoogleRedirectBase(runtimeGoogleEnv.redirectBaseUrl || "")
-          === "https://cstlogistic.co.id/api/callback/google";
-      } catch {
-        return false;
-      }
-    })(),
-  };
+
   return {
     google: Boolean(googleGisClientId()),
     googleClientId: googleGisClientId(),
@@ -1039,11 +1004,10 @@ export async function authCapabilities() {
       legacyGoogleOauth: googleStatus,
       googleConfigSource,
       googleEnvComplete,
-      googleSecretDiagnostics,
       email: SAFE_DEV_AUTH ? "test" : emailReady ? "configured" : "unconfigured",
       whatsapp: whatsappStatus.status,
     },
-    devLogin: !IS_PRODUCTION,
+    devLogin: SAFE_DEV_AUTH,
   };
 }
 
@@ -1139,7 +1103,7 @@ export async function handleGoogleIdToken(request, response) {
   if (registration) validateRegistrationIntent(registration);
 
   const ip = requestIp(request);
-  enforceRateLimit(`google-id-token:ip:${ip}`, 20, 15 * 60 * 1000);
+  await enforceRateLimit(`google-id-token:ip:${ip}`, 20, 15 * 60 * 1000);
 
   const user = await withTransaction(async (dbQuery) => {
     const profile = await verifyGoogleIdToken(credential, dbQuery);
@@ -1162,8 +1126,8 @@ export async function handlePasswordLogin(request, response) {
   if (!email || !password) throw errorWithStatus(400, "Email dan password wajib diisi.");
 
   const ip = requestIp(request);
-  enforceRateLimit(`password-login:ip:${ip}`, 10, 15 * 60 * 1000);
-  enforceRateLimit(`password-login:email:${email}`, 10, 15 * 60 * 1000);
+  await enforceRateLimit(`password-login:ip:${ip}`, 10, 15 * 60 * 1000);
+  await enforceRateLimit(`password-login:email:${email}`, 10, 15 * 60 * 1000);
 
   const result = await query(
     `select id, name, email, phone, company, role, customer_type, account_status, auth_version, password_hash
@@ -1194,8 +1158,8 @@ export async function handleForgotPassword(request, response) {
   }
 
   const ip = requestIp(request);
-  enforceRateLimit(`forgot-password:ip:${ip}`, 5, 15 * 60 * 1000);
-  enforceRateLimit(`forgot-password:email:${email}`, 3, 60 * 60 * 1000);
+  await enforceRateLimit(`forgot-password:ip:${ip}`, 5, 15 * 60 * 1000);
+  await enforceRateLimit(`forgot-password:email:${email}`, 3, 60 * 60 * 1000);
 
   if (!SAFE_DEV_AUTH && !(await emailConfigured())) {
     throw errorWithStatus(503, "Layanan email belum dikonfigurasi. Hubungi admin.");
@@ -1269,8 +1233,8 @@ export async function handleResetPasswordWithToken(request, response) {
   }
 
   const ip = requestIp(request);
-  enforceRateLimit(`reset-password:ip:${ip}`, 10, 15 * 60 * 1000);
-  enforceRateLimit(`reset-password:email:${email}`, 10, 15 * 60 * 1000);
+  await enforceRateLimit(`reset-password:ip:${ip}`, 10, 15 * 60 * 1000);
+  await enforceRateLimit(`reset-password:email:${email}`, 10, 15 * 60 * 1000);
 
   const tokenHash = hashToken(rawToken);
   const passwordHash = await bcrypt.hash(password, 12);
@@ -1326,39 +1290,41 @@ export async function handleEmailOtpRequest(request, response) {
   }
 
   const ip = requestIp(request);
-  enforceRateLimit(`email-otp-request:ip:${ip}`, 5, 15 * 60 * 1000);
-  enforceRateLimit(`email-otp-request:email:${email}`, 3, 10 * 60 * 1000);
+  await enforceRateLimit(`email-otp-request:ip:${ip}`, 5, 15 * 60 * 1000);
+  await enforceRateLimit(`email-otp-request:email:${email}`, 3, 10 * 60 * 1000);
 
   try {
-    const recent = await query(
-      `select count(*)::int as count
-         from public.portal_email_otp_codes
-        where email = $1
-          and created_at >= now() - interval '10 minutes'`,
-      [email],
-    );
-    if (Number(recent.rows[0]?.count ?? 0) >= 3) {
-      throw errorWithStatus(429, "Terlalu banyak permintaan OTP. Coba lagi nanti.");
-    }
-
     const code = randomCode();
-    const inserted = await query(
-      `insert into public.portal_email_otp_codes (email, code_hash, expires_at)
-       values ($1, $2, now() + interval '10 minutes')
-       returning id`,
-      [email, await bcrypt.hash(code, 10)],
-    );
+    const codeHash = await bcrypt.hash(code, 10);
+    const inserted = await withOtpIdentityTransaction("email", email, async (dbQuery) => {
+      const recent = await dbQuery(
+        `select count(*)::int as count
+           from public.portal_email_otp_codes
+          where email = $1
+            and created_at >= clock_timestamp() - interval '10 minutes'`,
+        [email],
+      );
+      if (Number(recent.rows[0]?.count ?? 0) >= 3) {
+        throw errorWithStatus(429, "Terlalu banyak permintaan OTP. Coba lagi nanti.");
+      }
+      return dbQuery(
+        `insert into public.portal_email_otp_codes (email, code_hash, created_at, expires_at)
+         values ($1, $2, clock_timestamp(), clock_timestamp() + interval '10 minutes')
+         returning id`,
+        [email, codeHash],
+      );
+    });
     const challengeId = inserted.rows[0]?.id;
 
     if (!SAFE_DEV_AUTH && !(await emailConfigured())) {
-      await query("delete from public.portal_email_otp_codes where id = $1", [challengeId]).catch(() => {});
+      await query("update public.portal_email_otp_codes set expires_at = now() where id = $1 and verified = false", [challengeId]).catch(() => {});
       throw errorWithStatus(503, "Layanan email belum dikonfigurasi. Hubungi admin.");
     }
 
     try {
       await sendEmailOtp(email, code);
     } catch {
-      await query("delete from public.portal_email_otp_codes where id = $1", [challengeId]).catch(() => {});
+      await query("update public.portal_email_otp_codes set expires_at = now() where id = $1 and verified = false", [challengeId]).catch(() => {});
       throw errorWithStatus(503, "Gagal mengirim email OTP. Periksa alamat email lalu coba lagi.");
     }
 
@@ -1381,19 +1347,19 @@ export async function handleEmailOtpVerify(request, response) {
   const code = typeof body.code === "string" ? body.code.trim() : "";
   if (!email || !/^\d{6}$/.test(code)) throw errorWithStatus(400, "Email dan kode OTP diperlukan.");
   const ip = requestIp(request);
-  enforceRateLimit(`email-otp-verify:ip:${ip}`, 10, 15 * 60 * 1000);
-  enforceRateLimit(`email-otp-verify:email:${email}`, 10, 15 * 60 * 1000);
+  await enforceRateLimit(`email-otp-verify:ip:${ip}`, 10, 15 * 60 * 1000);
+  await enforceRateLimit(`email-otp-verify:email:${email}`, 10, 15 * 60 * 1000);
 
   const latest = await query(
-    `select id, code_hash, attempts, expires_at
+    `select id, code_hash, attempts, expires_at, verified
        from public.portal_email_otp_codes
-      where email = $1 and verified = false
-      order by created_at desc
+      where email = $1
+      order by created_at desc, id desc
       limit 1`,
     [email],
   );
   const challenge = latest.rows[0];
-  if (!challenge) throw errorWithStatus(401, "Tidak ada OTP aktif. Minta kode baru.");
+  if (!challenge || challenge.verified !== false) throw errorWithStatus(401, "Tidak ada OTP aktif. Minta kode baru.");
   if (new Date(challenge.expires_at).getTime() <= Date.now()) {
     throw errorWithStatus(401, "Kode OTP sudah kadaluarsa.");
   }
@@ -1420,11 +1386,16 @@ export async function handleEmailOtpVerify(request, response) {
     || body.company != null;
   if (hasRegistrationIntent) validateRegistrationIntent(registrationIntent);
 
-  const created = await withTransaction(async (dbQuery) => {
+  const created = await withOtpIdentityTransaction("email", email, async (dbQuery) => {
     const consumed = await dbQuery(
-      `update public.portal_email_otp_codes
+      `update public.portal_email_otp_codes as otp
           set verified = true, expires_at = now()
-        where id = $1 and verified = false and expires_at > now() and attempts < 5
+        where otp.id = $1 and otp.verified = false and otp.expires_at > clock_timestamp() and otp.attempts < 5
+          and not exists (
+            select 1 from public.portal_email_otp_codes newer
+            where newer.email = otp.email
+              and (newer.created_at, newer.id) > (otp.created_at, otp.id)
+          )
         returning id`,
       [challenge.id],
     );
@@ -1449,35 +1420,38 @@ export async function handleWaOtpRequest(request, response) {
   const phone = normalizePhone(body.phone);
   if (!validPhone(phone)) throw errorWithStatus(400, "Nomor HP tidak valid.");
   const ip = requestIp(request);
-  enforceRateLimit(`wa-otp-request:ip:${ip}`, 10, 15 * 60 * 1000);
-  enforceRateLimit(`wa-otp-request:phone:${phone}`, 3, 10 * 60 * 1000);
+  await enforceRateLimit(`wa-otp-request:ip:${ip}`, 10, 15 * 60 * 1000);
+  await enforceRateLimit(`wa-otp-request:phone:${phone}`, 3, 10 * 60 * 1000);
 
-  const recent = await query(
-    `select count(*)::int as count
-       from public.wa_otp_codes
-      where phone = $1 and purpose = 'login'
-        and created_at >= now() - interval '10 minutes'`,
-    [phone],
-  );
-  if (Number(recent.rows[0]?.count ?? 0) >= 3) {
-    throw errorWithStatus(429, "Terlalu banyak permintaan OTP. Coba lagi nanti.");
-  }
   const code = randomCode();
-  const inserted = await query(
-    `insert into public.wa_otp_codes (phone, code_hash, purpose, expires_at)
-     values ($1, $2, 'login', now() + interval '5 minutes')
-     returning id`,
-    [phone, await bcrypt.hash(code, 10)],
-  );
+  const codeHash = await bcrypt.hash(code, 10);
+  const inserted = await withOtpIdentityTransaction("wa-login", phone, async (dbQuery) => {
+    const recent = await dbQuery(
+      `select count(*)::int as count
+         from public.wa_otp_codes
+        where phone = $1 and purpose = 'login'
+          and created_at >= clock_timestamp() - interval '10 minutes'`,
+      [phone],
+    );
+    if (Number(recent.rows[0]?.count ?? 0) >= 3) {
+      throw errorWithStatus(429, "Terlalu banyak permintaan OTP. Coba lagi nanti.");
+    }
+    return dbQuery(
+      `insert into public.wa_otp_codes (phone, code_hash, purpose, created_at, expires_at)
+       values ($1, $2, 'login', clock_timestamp(), clock_timestamp() + interval '5 minutes')
+       returning id`,
+      [phone, codeHash],
+    );
+  });
   const challengeId = inserted.rows[0]?.id;
-  if (!SAFE_DEV_AUTH && !fonnteConfigured()) {
-    await query("delete from public.wa_otp_codes where id = $1", [challengeId]);
+  if (!SAFE_DEV_AUTH && !(await customerPortalFonnteConfigured())) {
+    await query("update public.wa_otp_codes set expires_at = now() where id = $1 and verified = false", [challengeId]);
     throw errorWithStatus(503, "Layanan WhatsApp belum dikonfigurasi. Hubungi admin.");
   }
   try {
     await sendWhatsAppOtp(phone, code);
   } catch {
-    await query("delete from public.wa_otp_codes where id = $1", [challengeId]);
+    await query("update public.wa_otp_codes set expires_at = now() where id = $1 and verified = false", [challengeId]);
     throw errorWithStatus(503, "Gagal mengirim OTP via WhatsApp. Coba lagi.");
   }
   json(response, 200, {
@@ -1494,19 +1468,19 @@ export async function handleWaOtpVerify(request, response) {
   if (!validPhone(phone) || !/^\d{6}$/.test(code)) {
     throw errorWithStatus(400, "Nomor HP dan kode OTP diperlukan.");
   }
-  enforceRateLimit(`wa-otp-verify:ip:${requestIp(request)}`, 10, 15 * 60 * 1000);
-  enforceRateLimit(`wa-otp-verify:phone:${phone}`, 10, 15 * 60 * 60 * 1000);
+  await enforceRateLimit(`wa-otp-verify:ip:${requestIp(request)}`, 10, 15 * 60 * 1000);
+  await enforceRateLimit(`wa-otp-verify:phone:${phone}`, 10, 15 * 60 * 60 * 1000);
 
   const latest = await query(
-    `select id, code_hash, attempts, expires_at
+    `select id, code_hash, attempts, expires_at, verified
        from public.wa_otp_codes
-      where phone = $1 and purpose = 'login' and verified = false
-      order by created_at desc
+      where phone = $1 and purpose = 'login'
+      order by created_at desc, id desc
       limit 1`,
     [phone],
   );
   const challenge = latest.rows[0];
-  if (!challenge) throw errorWithStatus(400, "OTP tidak ditemukan. Minta OTP baru.");
+  if (!challenge || challenge.verified !== false) throw errorWithStatus(400, "OTP tidak ditemukan atau sudah digunakan. Minta OTP baru.");
   if (new Date(challenge.expires_at).getTime() <= Date.now()) throw errorWithStatus(400, "OTP kadaluarsa. Minta OTP baru.");
   if (Number(challenge.attempts) >= 5) throw errorWithStatus(429, "Terlalu banyak percobaan. Minta OTP baru.");
   if (!(await bcrypt.compare(code, challenge.code_hash))) {
@@ -1520,16 +1494,22 @@ export async function handleWaOtpVerify(request, response) {
   }
 
   const verifyToken = crypto.randomBytes(32).toString("hex");
-  const consumed = await query(
-    `update public.wa_otp_codes
+  const consumed = await withOtpIdentityTransaction("wa-login", phone, (dbQuery) => dbQuery(
+    `update public.wa_otp_codes as otp
         set verified = true,
             verify_token = null,
             verify_token_hash = $2,
-            expires_at = now() + interval '10 minutes'
-      where id = $1 and verified = false and expires_at > now() and attempts < 5
+            expires_at = clock_timestamp() + interval '10 minutes'
+      where otp.id = $1 and otp.verified = false and otp.expires_at > clock_timestamp() and otp.attempts < 5
+        and otp.purpose = 'login'
+        and not exists (
+          select 1 from public.wa_otp_codes newer
+          where newer.phone = otp.phone and newer.purpose = otp.purpose
+            and (newer.created_at, newer.id) > (otp.created_at, otp.id)
+        )
       returning id`,
     [challenge.id, hashToken(verifyToken)],
-  );
+  ));
   if (!consumed.rows[0]) throw errorWithStatus(400, "OTP sudah digunakan. Minta OTP baru.");
   json(response, 200, { verifyToken, phone });
 }
@@ -1539,45 +1519,50 @@ export async function handleWaLogin(request, response) {
   const verifyToken = typeof body.verifyToken === "string" ? body.verifyToken : "";
   if (!verifyToken) throw errorWithStatus(400, "Token verifikasi diperlukan.");
   const tokenHash = hashToken(verifyToken);
-  const challengeResult = await query(
-    `select id, phone, expires_at
-       from public.wa_otp_codes
-      where verify_token_hash = $1 and verified = true
-      limit 1`,
-    [tokenHash],
-  );
-  const challenge = challengeResult.rows[0];
-  if (!challenge || new Date(challenge.expires_at).getTime() <= Date.now()) {
-    throw errorWithStatus(400, "Token verifikasi tidak valid atau kadaluarsa.");
-  }
-  const users = await findUserByPhone(challenge.phone);
-  if (!users.length) {
+  const rememberDays = Number(body.rememberDays);
+  const completed = await withTransaction(async (dbQuery) => {
+    const challengeResult = await dbQuery(
+      `select id, phone, expires_at
+         from public.wa_otp_codes
+        where verify_token_hash = $1 and verified = true and purpose = 'login'
+          and expires_at > clock_timestamp()
+        limit 1 for update`,
+      [tokenHash],
+    );
+    const challenge = challengeResult.rows[0];
+    if (!challenge) throw errorWithStatus(400, "Token verifikasi tidak valid atau kadaluarsa.");
+    const users = await findUserByPhone(challenge.phone, dbQuery);
+    // Preserve the token when the phone needs the registration flow.
+    if (!users.length) return { notRegistered: true };
+    if (users.length > 1) throw errorWithStatus(409, "Akun ambigu untuk nomor ini. Hubungi admin.");
+    if (!accountIsUsable(users[0])) throw errorWithStatus(403, "Akun tidak aktif dan tidak dapat digunakan.");
+    const consumed = await dbQuery(
+      `update public.wa_otp_codes
+          set verify_token = null, verify_token_hash = null, expires_at = now()
+        where id = $1 and verify_token_hash = $2 and verified = true
+          and purpose = 'login' and expires_at > clock_timestamp()
+        returning id`,
+      [challenge.id, tokenHash],
+    );
+    if (!consumed.rows[0]) throw errorWithStatus(400, "Token verifikasi sudah digunakan atau kadaluarsa.");
+    await linkIdentity(users[0].id, "whatsapp", challenge.phone, dbQuery);
+    let deviceToken;
+    if (Number.isFinite(rememberDays) && rememberDays > 0 && rememberDays <= 90) {
+      deviceToken = crypto.randomBytes(32).toString("hex");
+      const deviceHash = hashToken(deviceToken);
+      await dbQuery(
+        `insert into public.trusted_devices (phone, device_token, device_token_hash, expires_at)
+         values ($1, $2, $2, now() + ($3 * interval '1 day'))`,
+        [challenge.phone, deviceHash, rememberDays],
+      );
+    }
+    return { result: await loginUser(users[0]), deviceToken };
+  });
+  if (completed.notRegistered) {
     json(response, 404, { message: "Nomor HP belum terdaftar.", notRegistered: true });
     return;
   }
-  if (users.length > 1) throw errorWithStatus(409, "Akun ambigu untuk nomor ini. Hubungi admin.");
-  await linkIdentity(users[0].id, "whatsapp", challenge.phone);
-  const consumed = await query(
-    `update public.wa_otp_codes
-        set verify_token = null, verify_token_hash = null, expires_at = now()
-      where id = $1 and verify_token_hash = $2 and verified = true and expires_at > now()
-      returning id`,
-    [challenge.id, tokenHash],
-  );
-  if (!consumed.rows[0]) throw errorWithStatus(400, "Token verifikasi sudah digunakan.");
-  const result = await loginUser(users[0]);
-  let deviceToken;
-  const rememberDays = Number(body.rememberDays);
-  if (Number.isFinite(rememberDays) && rememberDays > 0 && rememberDays <= 90) {
-    deviceToken = crypto.randomBytes(32).toString("hex");
-    const deviceHash = hashToken(deviceToken);
-    await query(
-      `insert into public.trusted_devices (phone, device_token, device_token_hash, expires_at)
-       values ($1, $2, $2, now() + ($3 * interval '1 day'))`,
-      [challenge.phone, deviceHash, rememberDays],
-    );
-  }
-  json(response, 200, { ...result, deviceToken }, { "Set-Cookie": sessionCookies(result.token) });
+  json(response, 200, { ...completed.result, deviceToken: completed.deviceToken }, { "Set-Cookie": sessionCookies(completed.result.token) });
 }
 
 export async function handleWaRegister(request, response) {
@@ -1674,7 +1659,7 @@ export async function handleWaTrustedLogin(request, response) {
   const phone = normalizePhone(body.phone);
   const deviceToken = typeof body.deviceToken === "string" ? body.deviceToken : "";
   if (!validPhone(phone) || !deviceToken) throw errorWithStatus(400, "phone dan deviceToken diperlukan.");
-  enforceRateLimit(`wa-trusted-login:ip:${requestIp(request)}`, 20, 15 * 60 * 1000);
+  await enforceRateLimit(`wa-trusted-login:ip:${requestIp(request)}`, 20, 15 * 60 * 1000);
   const tokenHash = hashToken(deviceToken);
   const device = await query(
     `select id, phone, expires_at

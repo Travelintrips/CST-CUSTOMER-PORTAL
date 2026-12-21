@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { pool, query } from "./db.mjs";
+import { tenantScopeSql } from "./tenant-scope.mjs";
 import {
   bestEffortNotificationWrite,
   notifyAdmins,
@@ -59,9 +60,8 @@ function normalizePaymentTerm(value) {
 
 function normalizeDpPercent(value) {
   const parsed = Number(value);
-  return Number.isFinite(parsed) && parsed > 0 && parsed < 100
-    ? Number(parsed.toFixed(2))
-    : null;
+  const rounded = Number(parsed.toFixed(2));
+  return Number.isFinite(parsed) && rounded > 0 && rounded < 100 ? rounded : null;
 }
 
 function dpPercentFromTerm(value) {
@@ -126,26 +126,23 @@ function actor(user, actorType = "customer") {
   };
 }
 
-async function accessibleCompanyIds(user) {
-  const result = await query(
+async function accessibleCompanyIds(user, db = query, lock = false) {
+  const result = await db(
     `select company_id
        from public.portal_company_members
-      where portal_customer_id = $1 and is_active = true and company_id is not null`,
+      where portal_customer_id = $1 and is_active = true and company_id is not null
+      ${lock ? "order by company_id for share" : ""}`,
     [user.id],
   );
   return result.rows.map((row) => Number(row.company_id)).filter(Number.isInteger);
 }
 
 function ownerSql(alias = "r") {
-  return `(
-    ${alias}.portal_customer_id = $1
-    or lower(coalesce(${alias}.buyer_email, '')) = lower($2)
-    or ${alias}.company_id = any($3::int[])
-  )`;
+  return tenantScopeSql({ alias, emails: ["buyer_email"] });
 }
 
 async function loadOwnedRfq(rfqId, user, { client = query, forUpdate = false } = {}) {
-  const companyIds = await accessibleCompanyIds(user);
+  const companyIds = await accessibleCompanyIds(user, client, forUpdate);
   const result = await client(
     `select r.*
        from public.mkt_rfqs r
@@ -339,7 +336,7 @@ async function quoteDetail(db, quoteId) {
   const quote = result.rows[0];
   if (!quote) return null;
   const lines = await db(
-    `select ql.*, rl.item_name, rl.requested_qty, rl.item_unit
+    `select ql.*, rl.rfq_id as line_rfq_id, rl.item_name, rl.requested_qty, rl.item_unit
        from public.mkt_vendor_quote_lines ql
        join public.mkt_rfq_lines rl on rl.id = ql.rfq_line_id
       where ql.quote_id = $1 order by rl.sort_order, ql.id`,
@@ -347,6 +344,7 @@ async function quoteDetail(db, quoteId) {
   );
   const mappedLines = lines.rows.map((row) => ({
     rfqLineId: Number(row.rfq_line_id),
+    lineRfqId: Number(row.line_rfq_id),
     itemName: row.item_name,
     requestedQty: row.requested_qty,
     offeredQty: row.offered_qty,
@@ -481,14 +479,31 @@ async function poDetail(db, poId, { customerView = false } = {}) {
 
 async function createPo(db, rfq, quote, user) {
   const existing = await db("select id from public.mkt_purchase_orders where rfq_id = $1 for update", [rfq.id]);
-  if (existing.rows[0]) return Number(existing.rows[0].id);
+  if (existing.rows[0]) fail(409, "RFQ sudah memiliki PO sebelum persetujuan. Rekonsiliasi diperlukan.");
   const details = await quoteDetail(db, quote.id);
   if (!details || !details.lines.length) fail(409, "Quotation belum memiliki line yang valid.");
   const vendor = (await db("select id, name, address from public.suppliers where id = $1", [quote.vendor_id])).rows[0];
   if (!vendor) fail(409, "Vendor quotation tidak ditemukan.");
-  const total = details.lines.reduce((sum, line) => sum + Number(line.dealSubtotal ?? 0), 0);
+  // The proposal is a frozen IDR price snapshot. Reject inconsistent or foreign
+  // lines rather than issuing a PO with ambiguous quantities or totals.
+  const seen = new Set();
+  let totalCents = 0;
+  for (const line of details.lines) {
+    const qty = Number(line.offeredQty), price = Number(line.dealUnitPrice), subtotal = Number(line.dealSubtotal);
+    const cents = Math.round(subtotal * 100);
+    if (line.lineRfqId !== Number(rfq.id) || seen.has(line.rfqLineId) ||
+        line.currency !== "IDR" || ![qty,price,subtotal].every(Number.isFinite) ||
+        qty <= 0 || price <= 0 || subtotal <= 0 || !Number.isSafeInteger(cents) ||
+        Math.abs(qty * price - subtotal) > 0.00501) {
+      fail(409, "Line quotation tidak konsisten. Periksa RFQ, kuantitas, mata uang dan harga deal.");
+    }
+    seen.add(line.rfqLineId);
+    totalCents += cents;
+  }
+  if (!Number.isSafeInteger(totalCents) || totalCents <= 0) fail(409,"Total quotation tidak valid.");
+  const total = totalCents / 100;
   const paymentTermCode = quote.payment_term_code ?? normalizePaymentTerm(quote.payment_terms);
-  if (!paymentTermCode) fail(409, "Quotation belum memiliki syarat pembayaran yang valid.");
+  if (!Object.hasOwn(PAYMENT_TERM_LABELS, paymentTermCode)) fail(409, "Quotation belum memiliki syarat pembayaran yang valid.");
   const paymentDpPercent = paymentTermCode === "dp_after_receipt"
     ? (normalizeDpPercent(quote.payment_dp_percent) ?? dpPercentFromTerm(quote.payment_terms))
     : null;
@@ -536,7 +551,7 @@ async function createPo(db, rfq, quote, user) {
     await db(
       `insert into public.mkt_purchase_order_lines (po_id, item_name, qty, unit, unit_price, subtotal, notes)
        values ($1,$2,$3,$4,$5,$6,$7)`,
-      [poId, line.itemName, line.offeredQty, null, line.dealUnitPrice, line.dealSubtotal, line.notes],
+      [poId, line.itemName, line.offeredQty, line.unit, line.dealUnitPrice, line.dealSubtotal, line.notes],
     );
   }
   return poId;
@@ -679,6 +694,19 @@ async function submitRfq(user, rfqId, action) {
       return { status: "cancelled" };
     }
     if (rfq.status !== "draft") fail(409, "RFQ hanya dapat dikirim dari status draft.");
+    const pending = (await db("select id from public.mkt_rfq_approvals where rfq_id=$1 and status='pending' limit 1 for update", [rfq.id])).rows[0];
+    if (pending) {
+      if (rfq.approval_status !== "pending") fail(409, "Status approval RFQ tidak konsisten.");
+      return { status: "draft", approvalStatus: "pending", needsApproval: true };
+    }
+    if (rfq.approval_status === "pending") fail(409, "Record approval pending tidak tersedia.");
+    // Shared Phase 2F contract: buyer level >=2 requires an L1 company approver.
+    if (rfq.company_id != null && Number(rfq.buyer_approval_level ?? 0) >= 2) {
+      await db("insert into public.mkt_rfq_approvals(rfq_id,approver_level,status) values($1,1,'pending')", [rfq.id]);
+      await db("update public.mkt_rfqs set approval_status='pending',approval_requested_at=now(),approval_resolved_at=null,updated_at=now() where id=$1", [rfq.id]);
+      await writeEvent(db, {rfqId:rfq.id,user,actorType:"customer",action:"rfq_approval_requested",newValue:{approvalStatus:"pending"},description:"RFQ menunggu approval perusahaan"});
+      return {status:"draft",approvalStatus:"pending",needsApproval:true};
+    }
     await transitionRfq(db, rfq, "submitted", user, "RFQ dikirim customer", { actorType: "customer" });
     await notifyAdmins(db, {
       eventKey: `rfq-${rfq.id}-submitted`,
@@ -698,14 +726,16 @@ async function customerDecision(user, rfqId, approved, reason = null, idempotenc
   return withTransaction(async (db) => {
     const rfq = await loadOwnedRfq(rfqId, user, { client: db, forUpdate: true });
     if (approved && rfq.status === "awarded" && rfq.winning_quote_id) {
-      const existingPo = (await db(
-        `select id, po_number, vendor_id
+      const existing = (await db(
+        `select id, po_number, vendor_id,quote_id,company_id
            from public.mkt_purchase_orders
           where rfq_id=$1
-          order by id desc limit 1`,
+          order by id desc limit 2`,
         [rfq.id],
-      )).rows[0];
-      if (existingPo) {
+      )).rows;
+      const existingPo = existing[0];
+      if (existing.length === 1 && Number(existingPo.quote_id) === Number(rfq.winning_quote_id) &&
+          existingPo.company_id === rfq.company_id) {
         return {
           status: "awarded",
           poId: Number(existingPo.id),
@@ -720,10 +750,14 @@ async function customerDecision(user, rfqId, approved, reason = null, idempotenc
     }
     if (rfq.status !== "customer_review" || !rfq.proposed_quote_id) fail(409, "RFQ belum menunggu keputusan customer.");
     const quote = (await db("select * from public.mkt_vendor_quotes where id=$1 and rfq_id=$2 for update", [rfq.proposed_quote_id, rfq.id])).rows[0];
-    if (!quote) fail(409, "Quotation yang diajukan tidak ditemukan.");
+    if (!quote || !["submitted","selected"].includes(quote.status)) fail(409, "Quotation yang diajukan tidak tersedia untuk keputusan customer.");
     if (!approved) {
       await db("update public.mkt_rfqs set status='quoted', approval_status='rejected', approval_resolved_at=now(), proposed_quote_id=null, updated_at=now() where id=$1", [rfq.id]);
-      await db("update public.mkt_vendor_quotes set status='requote_requested', requote_notes=$1, requote_round=requote_round+1, updated_at=now() where id=$1", [reason]);
+      const changed = await db(
+        "update public.mkt_vendor_quotes set status='requote_requested', requote_notes=$1, requote_round=coalesce(requote_round,0)+1, updated_at=now() where id=$2 and rfq_id=$3 and status in ('submitted','selected')",
+        [reason, quote.id, rfq.id],
+      );
+      if (changed.rowCount !== 1) fail(409, "Quotation sudah berubah. Muat ulang sebelum menolak.");
       await writeEvent(
         db,
         {
@@ -736,7 +770,7 @@ async function customerDecision(user, rfqId, approved, reason = null, idempotenc
           newValue: { status: "quoted", approvalStatus: "rejected" },
           description: reason || "Quotation ditolak customer",
         },
-        `rfq:${rfq.id}:customer-reject:${quote.id}:${idempotencyKey ?? quote.requote_round}`,
+        `rfq:${rfq.id}:customer-reject:${quote.id}:${quote.requote_round ?? 0}`,
       );
       await customerNotification(db, rfq, `rfq-${rfq.id}-customer-rejected-${quote.id}`, "rfq_quote_rejected", "Quotation ditolak", reason || "Quotation ditolak dan dikembalikan untuk evaluasi.");
       await notifyAdmins(db, {
@@ -753,9 +787,11 @@ async function customerDecision(user, rfqId, approved, reason = null, idempotenc
       return { status: "quoted", rejected: true };
     }
     const poId = await createPo(db, rfq, quote, user);
-    await db("update public.mkt_vendor_quotes set status='selected', updated_at=now() where id=$1 and status in ('submitted','selected')", [quote.id]);
+    const selected = await db("update public.mkt_vendor_quotes set status='selected', updated_at=now() where id=$1 and rfq_id=$2 and status in ('submitted','selected')", [quote.id,rfq.id]);
+    if (selected.rowCount !== 1) fail(409,"Quotation sudah berubah.");
     await db("update public.mkt_vendor_quotes set status='rejected', updated_at=now() where rfq_id=$1 and id<>$2 and status not in ('rejected','expired','withdrawn')", [rfq.id, quote.id]);
-    await db("update public.mkt_rfqs set status='awarded', approval_status='approved', approval_resolved_at=now(), winning_quote_id=$1, winner_selected_at=now(), winner_selected_by=$2, updated_at=now() where id=$3 and status='customer_review'", [quote.id, String(user.id), rfq.id]);
+    const awarded = await db("update public.mkt_rfqs set status='awarded', approval_status='approved', approval_resolved_at=now(), winning_quote_id=$1, winner_selected_at=now(), winner_selected_by=$2, updated_at=now() where id=$3 and status='customer_review' and proposed_quote_id=$1", [quote.id, String(user.id), rfq.id]);
+    if (awarded.rowCount !== 1) fail(409,"RFQ berubah sebelum persetujuan.");
     await writeEvent(db, { rfqId: rfq.id, quoteId: quote.id, poId, user, actorType: "customer", action: "customer_approved_quote", oldValue: { status: rfq.status }, newValue: { status: "awarded", poId }, description: "Quotation disetujui customer dan PO dibuat" }, `rfq:${rfq.id}:customer-approve`);
     await customerNotification(db, rfq, `rfq-${rfq.id}-po-created`, "purchase_order_created", "Purchase Order dibuat", "Quotation disetujui dan Purchase Order telah dibuat.", { quoteId: quote.id, poId });
     await notifyAdmins(db, {
@@ -813,34 +849,57 @@ async function handlePortalAction(request, response, user, pathname, body) {
     return true;
   }
   if (request.method === "GET" && pathname === "/api/mkt/portal/rfqs/pending-approvals") {
-    const companyIds = await accessibleCompanyIds(user);
     const result = await query(
-      `select r.id, r.rfq_number, r.buyer_name, r.buyer_company, r.status, r.approval_status,
-              r.proposed_quote_id, r.created_at, a.id as approval_id, a.approver_level
+      `select r.*, a.id as approval_id,a.approver_level,a.requested_at
          from public.mkt_rfqs r join public.mkt_rfq_approvals a on a.rfq_id=r.id and a.status='pending'
-        where ${ownerSql("r")} order by a.requested_at desc`,
-      [user.id, user.email, companyIds],
+        where r.status='draft' and r.approval_status='pending'
+          and exists (
+            select 1 from public.portal_company_members m
+             where m.portal_customer_id=$1 and m.company_id=r.company_id and m.is_active=true
+               and m.buyer_role in ('procurement','finance','admin')
+               and a.approver_level>=1
+               and (a.approver_level=1 or m.approval_level>=a.approver_level)
+               and (a.approver_member_id is null or a.approver_member_id=m.id)
+          )
+        order by a.requested_at desc,a.id desc`,
+      [user.id],
     );
-    response._sendJson(200, { ok: true, data: result.rows });
+    const data = result.rows.map(r=>({
+      rfqId:Number(r.id),rfqNumber:r.rfq_number,rfqStatus:r.status,approvalStatus:r.approval_status,
+      approvalRequestedAt:r.approval_requested_at,buyerName:r.buyer_name,buyerEmail:r.buyer_email,
+      buyerCompany:r.buyer_company,buyerRole:r.buyer_role,buyerDepartment:r.buyer_department,
+      buyerApprovalLevel:r.buyer_approval_level,notes:r.notes,requiredDeliveryDate:r.required_delivery_date,
+      createdAt:r.created_at,pendingApproval:{id:Number(r.approval_id),approverLevel:Number(r.approver_level),status:"pending",requestedAt:r.requested_at},
+    }));
+    response._sendJson(200, { ok: true, data, count:data.length });
     return true;
   }
   const approval = pathname.match(/^\/api\/mkt\/portal\/rfqs\/(\d+)\/(approve|reject)$/);
   if (request.method === "POST" && approval) {
     const rfqId = integer(approval[1], "RFQ");
-    const companyIds = await accessibleCompanyIds(user);
-    const member = (await query(
-      `select m.* from public.portal_company_members m where m.portal_customer_id=$1 and m.is_active=true and m.company_id=any($2::int[]) limit 1`,
-      [user.id, companyIds],
-    )).rows[0];
-    if (!member) fail(403, "Anda tidak memiliki hak approval perusahaan.");
     await withTransaction(async (db) => {
       const rfq = await loadOwnedRfq(rfqId, user, { client: db, forUpdate: true });
-      const approvalRow = (await db("select * from public.mkt_rfq_approvals where rfq_id=$1 and status='pending' order by requested_at desc limit 1 for update", [rfq.id])).rows[0];
-      if (!approvalRow) fail(409, "Tidak ada approval pending.");
+      if (rfq.company_id == null) fail(403, "RFQ tidak memiliki perusahaan approver.");
+      if (rfq.status !== "draft" || rfq.approval_status !== "pending") fail(409, "RFQ tidak menunggu approval perusahaan.");
+      const pending = (await db("select * from public.mkt_rfq_approvals where rfq_id=$1 and status='pending' order by requested_at desc,id desc limit 2 for update", [rfq.id])).rows;
+      if (pending.length !== 1) fail(409, "Record approval pending tidak tersedia atau tidak konsisten.");
+      const approvalRow = pending[0];
+      const member = (await db(
+        `select m.id from public.portal_company_members m
+          where m.portal_customer_id=$1 and m.company_id=$2 and m.is_active=true
+            and m.buyer_role in ('procurement','finance','admin')
+            and $3::int>=1 and ($3::int=1 or m.approval_level >= $3::int)
+            and ($4::int is null or m.id=$4::int)
+          limit 1 for share`,
+        [user.id,rfq.company_id,approvalRow.approver_level,approvalRow.approver_member_id],
+      )).rows[0];
+      if (!member) fail(403, "Anda tidak memiliki hak approval perusahaan.");
       const status = approval[2] === "approve" ? "approved" : "rejected";
-      await db("update public.mkt_rfq_approvals set status=$1, responded_at=now(), response_notes=$2, responder_member_id=$3 where id=$4", [status, text(body.notes), member.id, approvalRow.id]);
-      await db("update public.mkt_rfqs set approval_status=$1, approval_resolved_at=now(), updated_at=now() where id=$2", [status, rfq.id]);
-      await writeEvent(db, { rfqId: rfq.id, user, actorType: "customer_approver", action: `rfq_approval_${status}`, oldValue: { approvalStatus: "pending" }, newValue: { approvalStatus: status }, description: text(body.notes) || `Approval ${status}` });
+      const decided = await db("update public.mkt_rfq_approvals set status=$1, responded_at=now(), response_notes=$2, responder_member_id=$3, approver_member_id=$3 where id=$4 and status='pending'", [status, text(body.notes), member.id, approvalRow.id]);
+      if (decided.rowCount !== 1) fail(409, "Approval sudah diproses.");
+      const updated = await db("update public.mkt_rfqs set approval_status=$1, status=case when $1='approved' then 'submitted'::mkt_rfq_status else 'draft'::mkt_rfq_status end, approval_resolved_at=now(), updated_at=now() where id=$2 and status='draft' and approval_status='pending'", [status, rfq.id]);
+      if (updated.rowCount !== 1) fail(409, "Status RFQ sudah berubah.");
+      await writeEvent(db, { rfqId: rfq.id, user, actorType: "customer_approver", action: `rfq_approval_${status}`, oldValue: { approvalStatus: "pending" }, newValue: { approvalStatus: status, approvalId:approvalRow.id, responderMemberId:member.id }, description: text(body.notes) || `Approval ${status}` });
     });
     response._sendJson(200, { ok: true, status: approval[2] === "approve" ? "approved" : "rejected" });
     return true;
@@ -894,8 +953,10 @@ async function handleVendorQuote(request, response, pathname, body) {
   }
   let resultingStatus = quote.status;
   await withTransaction(async (db) => {
+    const lockedRfq = await loadAdminRfq(quote.rfq_id,{client:db,forUpdate:true});
     const lockedQuote = await loadQuote(db, true);
-    if (!lockedQuote) fail(404, "Link quotation tidak ditemukan.");
+    if (!lockedQuote || Number(lockedQuote.rfq_id) !== Number(lockedRfq.id)) fail(404, "Link quotation tidak ditemukan.");
+    if (RFQ_TERMINAL.has(lockedRfq.status)) fail(409,"RFQ sudah terminal.");
     const lockedExpired = lockedQuote.valid_until && new Date(lockedQuote.valid_until) < new Date();
     if (lockedExpired && !["submitted", "selected"].includes(lockedQuote.status)) fail(410, "Link quotation sudah kedaluwarsa.");
     const rfqLineIds = new Set((await db(
@@ -1094,8 +1155,12 @@ async function handleAdminMarketplace(request, response, pathname, body, user) {
     }
     if (request.method === "PUT") {
       await withTransaction(async (db) => {
+        const rfq = await loadAdminRfq(rfqId,{client:db,forUpdate:true});
         const q = (await db("select * from public.mkt_vendor_quotes where id=$1 and rfq_id=$2 for update", [quoteId, rfqId])).rows[0];
         if (!q) fail(404, "Quotation tidak ditemukan.");
+        if (!["quoted","quoting"].includes(rfq.status) || q.status !== "submitted") {
+          fail(409,"Harga proposal sudah terkunci. Gunakan proses revisi quotation.");
+        }
          if (body.expectedUpdatedAt && q.updated_at && new Date(body.expectedUpdatedAt).getTime() !== new Date(q.updated_at).getTime()) {
            fail(409, "Quotation berubah oleh proses lain. Muat ulang lalu coba lagi.");
          }
@@ -1494,8 +1559,9 @@ async function handlePublicVendorPo(request, response, pathname, body) {
 
       if (["handed_over", "departed"].includes(eventType)) {
         const paymentTermCode = po.payment_term_code ?? normalizePaymentTerm(po.payment_terms_snapshot);
-        if (!paymentTermCode) {
-          fail(409, "Syarat pembayaran PO belum ditetapkan. Hubungi admin CST sebelum barang diserahkan/dikirim.");
+        if (!Object.hasOwn(PAYMENT_TERM_LABELS,paymentTermCode) ||
+            (paymentTermCode === "dp_after_receipt" && !normalizeDpPercent(po.payment_dp_percent))) {
+          fail(409, "Syarat pembayaran PO belum ditetapkan atau tidak valid. Hubungi admin CST sebelum barang diserahkan/dikirim.");
         }
         const totals = await paymentTotalsForPo(db, po);
         const requiredAmount = requiredBeforeHandover(po, totals);
