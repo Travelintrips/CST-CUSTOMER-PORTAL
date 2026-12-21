@@ -20,7 +20,7 @@ test("CP-011 billing handlers exercise reservation, settlement, replay and rollb
   await fixture.connect();
   try {
     assert.deepEqual((await fixture.query("select current_database() as name,current_user as owner")).rows[0],{name:"cp006_fixture",owner:"cp006_fixture"});
-    for (const name of ["sales_documents","payments","activity_logs","portal_customers","portal_company_members","portal_customer_notifications","portal_customer_profiles","customer_verification_documents","mkt_rfqs","mkt_rfq_lines","mkt_rfq_approvals","mkt_purchase_orders","logistic_orders","logistic_order_items","mkt_gateway_payments","rfq_activity_logs","mkt_po_shipments","mkt_purchase_order_lines","mkt_po_shipment_items","mkt_po_shipment_events","mkt_po_goods_receipts","mkt_po_goods_receipt_items","mkt_vendor_quotes","suppliers","mkt_vendor_quote_lines"]) {
+    for (const name of ["sales_documents","payments","activity_logs","portal_customers","portal_company_members","portal_customer_notifications","portal_customer_profiles","customer_verification_documents","mkt_rfqs","mkt_rfq_lines","mkt_rfq_approvals","mkt_purchase_orders","logistic_orders","logistic_order_items","mkt_gateway_payments","rfq_activity_logs","mkt_po_shipments","mkt_purchase_order_lines","mkt_po_shipment_items","mkt_po_shipment_events","mkt_po_goods_receipts","mkt_po_goods_receipt_items","mkt_vendor_quotes","suppliers","mkt_vendor_quote_lines","mkt_po_payment_proofs"]) {
       assert.equal((await fixture.query("select to_regclass($1) as existing",["public."+name])).rows[0].existing,null);
     }
     for (const name of ["payment_status","sales_payment_status","payment_ref_kind","payment_provider","mkt_rfq_status","mkt_po_status"]) {
@@ -30,20 +30,20 @@ test("CP-011 billing handlers exercise reservation, settlement, replay and rollb
       begin;
       create type public.payment_status as enum ('pending','paid','expired','cancelled','failed');
       create type public.sales_payment_status as enum ('unpaid','partial','paid');
-      create type public.payment_ref_kind as enum ('logistic');
+      create type public.payment_ref_kind as enum ('logistic','purchase');
       create type public.payment_provider as enum ('paylabs');
       create type public.mkt_rfq_status as enum ('draft','submitted','cancelled','customer_review','quoted','awarded','quoting','expired');
       create table public.mkt_rfqs(id int primary key,rfq_number text,status public.mkt_rfq_status,company_id int,portal_customer_id int,buyer_email text,created_at timestamptz default now(),
         approval_status text default 'none',buyer_approval_level int,approval_requested_at timestamptz,approval_resolved_at timestamptz,updated_at timestamptz);
       create table public.mkt_rfq_lines(id int primary key,rfq_id int,vendor_catalog_item_id int,item_name text,item_description text,item_unit text,requested_qty numeric,target_price_per_unit numeric,notes text,sort_order int);
       create table public.mkt_rfq_approvals(id serial primary key,rfq_id int,approver_level int,status text,requested_at timestamptz default now(),responded_at timestamptz,response_notes text,approver_member_id int,responder_member_id int);
-      create type public.mkt_po_status as enum ('in_transit','partially_delivered','delivered','completed','closed','cancelled','vendor_rejected','rejected_goods','issued');
+      create type public.mkt_po_status as enum ('in_transit','partially_delivered','delivered','completed','closed','cancelled','vendor_rejected','rejected_goods','issued','ready_to_ship');
       alter table public.mkt_rfqs add buyer_name text,add delivery_address text,add buyer_phone text,add proposed_quote_id int,add winning_quote_id int,add winner_selected_at timestamptz,add winner_selected_by text;
       create table public.mkt_purchase_orders(id serial primary key,rfq_id int,grand_total numeric,po_number text,status public.mkt_po_status,payment_term_code text,payment_due_at timestamptz,updated_at timestamptz,actual_completion_date date,quote_id int,company_id int,vendor_id int,total_amount numeric,tax_amount numeric,created_by text,vendor_name_snapshot text,vendor_address_snapshot text,payment_terms_snapshot text,payment_dp_percent numeric,payment_status text,incoterm_snapshot text,quotation_number_snapshot text,quotation_date_snapshot date,currency_snapshot text,lead_time_days_snapshot int,vendor_token text,vendor_token_expires_at timestamptz,expected_completion_date date);
-      create table public.mkt_po_shipments(id int primary key,po_id int,shipment_status text,actual_arrival timestamptz,updated_at timestamptz);
+      create table public.mkt_po_shipments(id int primary key,po_id int,shipment_status text,actual_arrival timestamptz,actual_departure timestamptz,updated_at timestamptz);
       create table public.mkt_purchase_order_lines(id serial primary key,po_id int,item_name text,qty numeric,unit text,unit_price numeric,subtotal numeric,notes text);
       create table public.mkt_po_shipment_items(id int primary key,shipment_id int,po_line_id int,line_number int,qty numeric);
-      create table public.mkt_po_shipment_events(id serial primary key,shipment_id int,event_type text);
+      create table public.mkt_po_shipment_events(id serial primary key,shipment_id int,event_type text,event_sequence int,note text,location text,latitude numeric,longitude numeric,actor_type text,actor_id text,idempotency_key text);
       create table public.mkt_po_goods_receipts(id serial primary key,shipment_id int,receipt_number text,receipt_type text,inspection_status text,received_by text,received_at timestamptz,notes text,idempotency_key text,created_at timestamptz default now(),unique(shipment_id,idempotency_key));
       create table public.mkt_po_goods_receipt_items(id serial primary key,goods_receipt_id int,shipment_item_id int,received_qty numeric,accepted_qty numeric,rejected_qty numeric,condition text,notes text);
       create table public.mkt_vendor_quotes(id int primary key,rfq_id int,vendor_id int,status text,requote_notes text,requote_round int,updated_at timestamptz,payment_term_code text,payment_terms text,payment_dp_percent numeric,incoterm text,quotation_number text,quotation_date date);
@@ -58,7 +58,8 @@ test("CP-011 billing handlers exercise reservation, settlement, replay and rollb
         customer_quote_status text,customer_confirm_status text,customer_confirmed_at timestamptz,admin_approval_status text,operational_status text,
         quote_notes text,updated_at timestamptz,final_selling_price numeric,final_price numeric,approved_quote_id int,payment_status text,payment_proof_url text);
       create table public.logistic_order_items(id int primary key,order_id int,category text,service_name text,calculator_type text,input_data jsonb,calculation_result jsonb,subtotal numeric,created_at timestamptz,item_source text,vendor_catalog_item_id int,vendor_id int,service_type text,price_snapshot jsonb,calculation_input jsonb);
-      create table public.mkt_gateway_payments(id int primary key,ref_kind public.payment_ref_kind,ref_id int,provider public.payment_provider,status public.payment_status);
+      create table public.mkt_gateway_payments(id int primary key,ref_kind public.payment_ref_kind,ref_id int,provider public.payment_provider,status public.payment_status,amount numeric,expired_at timestamptz);
+      create table public.mkt_po_payment_proofs(id serial primary key,po_id int,review_status text,ocr_amount numeric);
       insert into public.logistic_orders(id,order_number,portal_customer_id,company_id,email,customer_quote_status,final_selling_price,approved_quote_id,payment_status) values
         (601,'LOG-A',42,7,'a@example.invalid','pending_customer_approval',100,1,'pending'),
         (602,'LOG-PAY',42,7,'a@example.invalid','approved',100,2,'pending'),
@@ -479,7 +480,27 @@ test("CP-011 billing handlers exercise reservation, settlement, replay and rollb
     assert.equal((await fixture.query("select status from public.mkt_vendor_quotes where id=828")).rows[0].status,"rejected");
     assert.equal((await fixture.query("select count(*)::int n from public.activity_logs where rfq_id=721 and action='customer_approved_quote'")).rows[0].n,1);
     assert.equal((await edit()).status,409);
-    console.log("CP-018 award, immutable prices, PO snapshot, invalid quotation, rollback and concurrent replay PASS");
+    // Handover must count cleared funds, not submitted proofs or pending gateways.
+    await fixture.query(`
+      update public.mkt_purchase_orders set status='ready_to_ship' where id=${poId};
+      insert into public.mkt_po_shipments(id,po_id,shipment_status) values(1121,${poId},'ready_to_ship');
+      insert into public.mkt_po_payment_proofs(po_id,review_status,ocr_amount) values(${poId},'approved',29.99),(${poId},'submitted',100);
+      insert into public.mkt_gateway_payments(id,ref_kind,ref_id,provider,status,amount) values(21,'purchase',${poId},'paylabs','pending',0.01);
+    `);
+    const depart=(key)=>http("/api/mkt/admin/shipments/1121/events",{method:"POST",jwt:adminToken,headers:{"Idempotency-Key":key},body:{eventType:"departed"}});
+    assert.equal((await depart("cp018-dp-not-cleared")).status,409);
+    assert.equal((await fixture.query("select shipment_status from public.mkt_po_shipments where id=1121")).rows[0].shipment_status,"ready_to_ship");
+    await fixture.query("update public.mkt_gateway_payments set status='paid' where id=21");
+    await fixture.query("update public.mkt_purchase_orders set payment_term_code='invalid' where id=$1",[poId]);
+    assert.equal((await depart("cp018-invalid-term")).status,409);
+    await fixture.query("update public.mkt_purchase_orders set payment_term_code='dp_after_receipt',payment_dp_percent=99.999 where id=$1",[poId]);
+    assert.equal((await depart("cp018-invalid-dp")).status,409);
+    await fixture.query("update public.mkt_purchase_orders set payment_dp_percent=25 where id=$1",[poId]);
+    const departure=await depart("cp018-dp-cleared");
+    assert.equal(departure.status,200,JSON.stringify(departure.body));
+    assert.equal((await fixture.query("select shipment_status from public.mkt_po_shipments where id=1121")).rows[0].shipment_status,"in_transit");
+    assert.equal((await fixture.query("select count(*)::int n from public.mkt_po_shipment_events where shipment_id=1121 and event_type='departed'")).rows[0].n,1);
+    console.log("CP-018 award, immutable prices, PO snapshot, rollback, concurrent replay and cleared DP handover PASS");
     }
     console.log("CP-014 password login, rate limit, cookie exchange and verification object boundary PASS");
     console.log("CP-013 HTTP acceptance: CORS, JWT, tenant scope, payment and admin authorization PASS");
@@ -490,7 +511,7 @@ test("CP-011 billing handlers exercise reservation, settlement, replay and rollb
       if(runtime.exitCode===null && runtime.signalCode===null) {runtime.kill("SIGKILL"); await runtimeExited;}
     }
     if (closeDatabase) await closeDatabase();
-    if (created) await fixture.query("drop table public.mkt_vendor_quote_lines,public.mkt_po_shipments,public.mkt_purchase_order_lines,public.mkt_po_shipment_items,public.mkt_po_shipment_events,public.mkt_po_goods_receipts,public.mkt_po_goods_receipt_items,public.mkt_vendor_quotes,public.suppliers,public.rfq_activity_logs,public.mkt_gateway_payments,public.logistic_order_items,public.logistic_orders,public.mkt_purchase_orders,public.mkt_rfq_approvals,public.mkt_rfq_lines,public.mkt_rfqs,public.customer_verification_documents,public.portal_customer_profiles,public.portal_customer_notifications,public.activity_logs,public.payments,public.sales_documents,public.portal_company_members,public.portal_customers; drop type public.payment_status,public.sales_payment_status,public.payment_ref_kind,public.payment_provider,public.mkt_rfq_status,public.mkt_po_status");
+    if (created) await fixture.query("drop table public.mkt_po_payment_proofs,public.mkt_vendor_quote_lines,public.mkt_po_shipments,public.mkt_purchase_order_lines,public.mkt_po_shipment_items,public.mkt_po_shipment_events,public.mkt_po_goods_receipts,public.mkt_po_goods_receipt_items,public.mkt_vendor_quotes,public.suppliers,public.rfq_activity_logs,public.mkt_gateway_payments,public.logistic_order_items,public.logistic_orders,public.mkt_purchase_orders,public.mkt_rfq_approvals,public.mkt_rfq_lines,public.mkt_rfqs,public.customer_verification_documents,public.portal_customer_profiles,public.portal_customer_notifications,public.activity_logs,public.payments,public.sales_documents,public.portal_company_members,public.portal_customers; drop type public.payment_status,public.sales_payment_status,public.payment_ref_kind,public.payment_provider,public.mkt_rfq_status,public.mkt_po_status");
     await fixture.end();
   }
 });
