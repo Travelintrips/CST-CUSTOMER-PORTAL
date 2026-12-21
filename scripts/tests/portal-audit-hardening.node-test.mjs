@@ -605,3 +605,20 @@ test("CP-010 service requests hold tenant and parent locks until result commits;
   assert.ok(routes.includes("getServiceRequestItems(row.id, db)"));
   assert.ok(routes.includes("limit 1 for update"));
 });
+
+test("CP-011 payment ownership is copied from the authorized invoice and checked on replay and settlement", () => {
+  const source = readFileSync(new URL("../../server/billing-operations.mjs", import.meta.url), "utf8");
+  const totals = source.split("async function loadPaymentTotals")[1].split("async function paymentsForInvoice")[0];
+  assert.ok(totals.includes("company_id is distinct from $2"));
+  const detail = source.split("async function paymentsForInvoice")[1].split("async function linesForInvoice")[0];
+  assert.ok(detail.includes("company_id is not distinct from $2"));
+  const customer = source.split("export async function handleCustomerInvoices")[1].split("export async function handleAdminInvoices")[0];
+  assert.ok(customer.includes("payment_method, raw, company_id"));
+  assert.ok(customer.includes("invoice.company_id,"));
+  assert.ok(customer.indexOf("requirePaymentCompanyMatch(existing.rows[0], invoice)") < customer.indexOf("validatePaymentReplay(existing.rows[0]"));
+  assert.ok(customer.includes("loadPaymentTotals(db, invoice.id, invoice.company_id)"));
+  const admin = source.split("export async function handleAdminPayments")[1].split("export async function handleCustomerPayments")[0];
+  assert.ok(admin.indexOf("requirePaymentCompanyMatch(payment, invoice)") < admin.indexOf("if (payment.status === nextStatus)"));
+  assert.ok(admin.includes("loadPaymentTotals(db, invoice.id, invoice.company_id)"));
+  assert.ok(source.split("export async function handleCustomerPayments")[1].includes("p.company_id is not distinct from s.company_id"));
+});
