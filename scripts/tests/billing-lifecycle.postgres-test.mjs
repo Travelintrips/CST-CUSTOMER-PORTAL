@@ -589,6 +589,7 @@ test("CP-011 billing handlers exercise reservation, settlement, replay and rollb
     // acceptance assertions. Portal is a read/AR consumer, not refund owner.
     await fixture.query(`
       create table public.customer_portal_payment_refunds(payment_id int primary key,company_id int,sales_document_id int,amount numeric(14,2),journal_entry_id int);
+      create table public.sales_document_lines(id int primary key,document_id int,product_id int,name text,description text,quantity numeric,unit_price numeric,subtotal numeric,sales_uom_id int,base_qty numeric,meta jsonb,product_scope text,service_scope text);
       insert into public.portal_company_members values(42,1,true);
       insert into public.sales_documents(id,doc_number,kind,status,invoice_status,payment_status,amount_paid,customer_id,customer_name,total_amount,grand_total,company_id)
         values(103,'CP019C-REFUND','invoice','confirmed','invoiced','unpaid',0,42,'Fixture owner',100,100,1);
@@ -618,7 +619,7 @@ test("CP-011 billing handlers exercise reservation, settlement, replay and rollb
       assert.equal((await settle(replacement.body.payment.id)).status,200);
       assert.deepEqual((await fixture.query("select amount_paid,payment_status from public.sales_documents where id=103")).rows[0],{amount_paid:"100.00",payment_status:"paid"});
       console.log("CP019C_PORTAL_REFUND_PROJECTION_NET_AR_REPLAY_COMPANY_PASS");
-    }finally{await fixture.query("drop table public.customer_portal_payment_refunds")}
+    }finally{await fixture.query("drop table public.customer_portal_payment_refunds,public.sales_document_lines")}
 
     console.log("CP-019 exact proof, gateway pending, DP and full payment, duplicate approval, rollback, AR reconciliation PASS");
     }
