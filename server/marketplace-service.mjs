@@ -60,9 +60,8 @@ function normalizePaymentTerm(value) {
 
 function normalizeDpPercent(value) {
   const parsed = Number(value);
-  return Number.isFinite(parsed) && parsed > 0 && parsed < 100
-    ? Number(parsed.toFixed(2))
-    : null;
+  const rounded = Number(parsed.toFixed(2));
+  return Number.isFinite(parsed) && rounded > 0 && rounded < 100 ? rounded : null;
 }
 
 function dpPercentFromTerm(value) {
@@ -727,14 +726,16 @@ async function customerDecision(user, rfqId, approved, reason = null, idempotenc
   return withTransaction(async (db) => {
     const rfq = await loadOwnedRfq(rfqId, user, { client: db, forUpdate: true });
     if (approved && rfq.status === "awarded" && rfq.winning_quote_id) {
-      const existingPo = (await db(
-        `select id, po_number, vendor_id
+      const existing = (await db(
+        `select id, po_number, vendor_id,quote_id,company_id
            from public.mkt_purchase_orders
-          where rfq_id=$1 and quote_id=$2 and company_id is not distinct from $3
+          where rfq_id=$1
           order by id desc limit 2`,
-        [rfq.id,rfq.winning_quote_id,rfq.company_id],
-      )).rows[0];
-      if (existingPo) {
+        [rfq.id],
+      )).rows;
+      const existingPo = existing[0];
+      if (existing.length === 1 && Number(existingPo.quote_id) === Number(rfq.winning_quote_id) &&
+          existingPo.company_id === rfq.company_id) {
         return {
           status: "awarded",
           poId: Number(existingPo.id),
@@ -1558,8 +1559,9 @@ async function handlePublicVendorPo(request, response, pathname, body) {
 
       if (["handed_over", "departed"].includes(eventType)) {
         const paymentTermCode = po.payment_term_code ?? normalizePaymentTerm(po.payment_terms_snapshot);
-        if (!paymentTermCode) {
-          fail(409, "Syarat pembayaran PO belum ditetapkan. Hubungi admin CST sebelum barang diserahkan/dikirim.");
+        if (!Object.hasOwn(PAYMENT_TERM_LABELS,paymentTermCode) ||
+            (paymentTermCode === "dp_after_receipt" && !normalizeDpPercent(po.payment_dp_percent))) {
+          fail(409, "Syarat pembayaran PO belum ditetapkan atau tidak valid. Hubungi admin CST sebelum barang diserahkan/dikirim.");
         }
         const totals = await paymentTotalsForPo(db, po);
         const requiredAmount = requiredBeforeHandover(po, totals);
