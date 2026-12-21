@@ -1,6 +1,6 @@
 import { tenantScopeSql } from "./tenant-scope.mjs";
 import { pool, query } from "./db.mjs";
-import { centsAsDecimal, invoiceBalance, reserveInvoiceAmount, confirmInvoiceAmount, validatePaymentReplay } from "./billing-money.mjs";
+import { centsAsDecimal, invoiceBalance, reserveInvoiceAmount, confirmInvoiceAmount, validatePaymentReplay, isPortalManualPayment } from "./billing-money.mjs";
 import { signedPaymentProofUrl } from "./storage.mjs";
 import {
   bestEffortNotificationWrite,
@@ -365,7 +365,7 @@ export async function handleCustomerInvoices({ request, response, user, sendJson
       const requestedMethod = text(body.paymentMethod, "portal_manual");
       await db("select pg_advisory_xact_lock(hashtextextended($1, 0))", [key]);
       const existing = await db(
-        `select id, ref_kind, ref_id, ref_doc_number, amount, status, provider, company_id,
+        `select id, ref_kind, ref_id, ref_doc_number, amount, status, provider, company_id, raw,
                 provider_order_id, provider_merchant_trade_no, payment_method,
                 payment_url, expired_at, paid_at, created_at, updated_at
            from public.payments
@@ -376,6 +376,7 @@ export async function handleCustomerInvoices({ request, response, user, sendJson
       );
       if (existing.rows[0]) {
         requirePaymentCompanyMatch(existing.rows[0], invoice);
+        if (!isPortalManualPayment(existing.rows[0])) fail(409, "Idempotency-Key terhubung ke pembayaran gateway; gunakan jalur provider.");
         validatePaymentReplay(existing.rows[0], { invoiceId: invoice.id, requestedAmount: body.amount, requestedMethod });
         return { payment: mapPayment(existing.rows[0]), replayed: true };
       }
@@ -529,7 +530,7 @@ export async function handleAdminPayments({ request, response, user, sendJson, s
     if (!ref.rows[0]) fail(404, "Payment tidak ditemukan.");
     const invoice = await loadInvoice(ref.rows[0].ref_id, user, { db, admin: true, forUpdate: true });
     const paymentResult = await db(
-      `select p.id, p.ref_kind, p.ref_id, p.ref_doc_number, p.amount, p.status, p.provider, p.company_id,
+      `select p.id, p.ref_kind, p.ref_id, p.ref_doc_number, p.amount, p.status, p.provider, p.company_id, p.raw,
               p.provider_order_id, p.provider_merchant_trade_no, p.payment_method,
               p.payment_url, p.expired_at, p.paid_at, p.created_at, p.updated_at
          from public.payments p
@@ -541,6 +542,7 @@ export async function handleAdminPayments({ request, response, user, sendJson, s
     if (!payment) fail(404, "Payment tidak ditemukan.");
     requirePaymentCompanyMatch(payment, invoice);
     if (payment.status === nextStatus) return { payment: mapPayment(payment), invoice: null, replayed: true };
+    if (!isPortalManualPayment(payment)) fail(409, "Perubahan pembayaran gateway harus melalui jalur Finance/provider yang berwenang.");
     if (payment.status === "paid" && nextStatus !== "paid") {
       fail(409, "Payment paid tidak dapat dibatalkan melalui portal.");
     }
