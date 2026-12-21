@@ -410,6 +410,7 @@ export async function handleCustomerInvoices({ request, response, user, sendJson
       const invoice = await loadInvoice(invoiceId, user, { db, forUpdate: true });
       if(invoice.status==='cancelled')fail(409,"Invoice dibatalkan dan tidak dapat dibayar.");
       const requestedMethod = text(body.paymentMethod, "portal_manual");
+      if(process.env.CUSTOMER_PORTAL_FINANCE_MODE==="central" && (invoice.company_id!==1 || requestedMethod!=="portal_manual" || invoice.invoice_status!=="invoiced")) fail(409,"Invoice atau metode Finance tidak valid.");
       await db("select pg_advisory_xact_lock(hashtextextended($1, 0))", [key]);
       const existing = await db(
         `select id, ref_kind, ref_id, ref_doc_number, amount, status, provider, company_id, raw,
@@ -483,6 +484,31 @@ export async function handleCustomerInvoices({ request, response, user, sendJson
   }
 }
 
+// Independent invoice issuance event: no fabricated payment, no worker.
+async function issuedInvoiceEvent(db,invoice,replay){
+  if(process.env.CUSTOMER_PORTAL_FINANCE_MODE!=="central")return;
+  if(!["development","test"].includes(process.env.APP_ENV)||process.env.NODE_ENV==="production"||process.env.REPLIT_DEPLOYMENT||invoice.company_id!==1)fail(409,"Jalur Finance invoice belum diverifikasi.");
+  try {
+    const snapshot=`select sd.id,sd.company_id,sd.customer_id,'customer_portal:invoice:'||sd.id||':issued',
+      sd.doc_number,sd.invoice_number,sd.invoice_date,sd.due_date,sd.total_amount,sd.tax_amount,sd.grand_total,
+      'IDR',sd.product_scope::text,(select min(l.service_scope::text) from public.sales_document_lines l where l.document_id=sd.id),
+      sd.tax_rate_id,tr.tax_rate,sd.tax_treatment::text
+      from public.sales_documents sd join public.tax_rules tr on tr.id=sd.tax_rate_id and tr.company_id=sd.company_id
+      where sd.id=$1 and sd.company_id=1 and sd.invoice_status='invoiced'
+      and sd.status in ('confirmed','done','completed') and sd.tax_treatment='exclusive'
+      and (sd.product_scope='goods' or (sd.product_scope='jasa' and
+        (select count(distinct l.service_scope) from public.sales_document_lines l where l.document_id=sd.id)=1))`;
+    const columns="sales_document_id,company_id,customer_id,correlation_id,doc_number,invoice_number,invoice_date,due_date,net_amount,tax_amount,gross_amount,currency,product_scope,service_scope,tax_rule_id,tax_rate,tax_treatment";
+    if(replay){
+      const r=await db(`select 1 from ((${snapshot}) intersect (select ${columns} from public.customer_portal_invoice_finance_events where sales_document_id=$1)) exact`,[invoice.id]);
+      if(r.rows.length!==1)fail(409,"Event invoice historis perlu rekonsiliasi.");
+    }else{
+      const r=await db(`insert into public.customer_portal_invoice_finance_events(${columns}) ${snapshot} returning sales_document_id`,[invoice.id]);
+      if(r.rows.length!==1)fail(409,"Snapshot invoice Finance tidak valid.");
+    }
+  }catch(e){if(e.statusCode)throw e;fail(409,"Event invoice Finance gagal; penerbitan dibatalkan.");}
+}
+
 export async function handleAdminInvoices({ request, response, user, sendJson, sendError, invoiceId = null }) {
   if (request.method === "GET" && invoiceId == null) {
     sendJson(response, 200, { items: await listInvoices(user, { admin: true }) });
@@ -509,7 +535,7 @@ export async function handleAdminInvoices({ request, response, user, sendJson, s
   }
   const result = await withTransaction(async (db) => {
     const row = await loadInvoice(invoiceId, user, { db, admin: true, forUpdate: true });
-    if (row.invoice_status === "invoiced") return mapInvoice(row);
+    if (row.invoice_status === "invoiced") { await issuedInvoiceEvent(db,row,true); return mapInvoice(row); }
     if (!INVOICEABLE_STATUSES.has(row.status)) {
       fail(409, "Hanya order confirmed/done yang dapat diterbitkan invoice.");
     }
@@ -524,6 +550,7 @@ export async function handleAdminInvoices({ request, response, user, sendJson, s
         returning ${INVOICE_COLUMNS}`,
       [row.id],
     );
+    await issuedInvoiceEvent(db,updated.rows[0],false);
     const mapped = mapInvoice(updated.rows[0]);
     await writeBillingActivity(db, {
       user,

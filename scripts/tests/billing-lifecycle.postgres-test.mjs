@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import pg from "pg";
+import {readFile} from "node:fs/promises";
 import bcrypt from "bcryptjs";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
@@ -116,7 +117,7 @@ test("CP-011 billing handlers exercise reservation, settlement, replay and rollb
     assert.equal(database.pool.totalCount,0);
     database.pool.options.ssl = false;
     assert.deepEqual((await database.query("select current_database() as name,current_user as owner")).rows[0],{name:"cp006_fixture",owner:"cp006_fixture"});
-    const {handleCustomerInvoices,handleAdminPayments} = await import("../../server/billing-operations.mjs");
+    const {handleCustomerInvoices,handleAdminPayments,handleAdminInvoices} = await import("../../server/billing-operations.mjs");
     const call = async (handler,options) => {
       let reply;
       await handler({...options,response:{},sendJson:(_r,status,body)=>{reply={status,body};},sendError:(_r,status,message)=>{reply={status,message};}});
@@ -591,7 +592,7 @@ test("CP-011 billing handlers exercise reservation, settlement, replay and rollb
       create table public.customer_portal_payment_refunds(payment_id int,company_id int,sales_document_id int,amount numeric(14,2),journal_entry_id int unique);
       create table public.customer_portal_credit_notes(sales_document_id int primary key,company_id int,amount numeric(14,2),journal_entry_id int);
       create table public.tax_rules(id int primary key,company_id int,tax_rate numeric);
-      alter table public.sales_documents add column product_scope text,add column tax_rate_id int,add column tax_treatment text,add column tax_amount numeric;
+      alter table public.sales_documents add column product_scope text,add column tax_rate_id int,add column tax_treatment text,add column tax_amount numeric,add column payment_term_days int;
       create table public.customer_payment_finance_events(id serial primary key,source_project text,source_payment_id int,event_type text,correlation_id text,company_id int,customer_id int,sales_document_id int,amount numeric,currency text,payment_method text,payment_provider text,provider_reference text,paid_at timestamptz,confirmed_at timestamptz,schema_version int,product_scope text,service_scope text,tax_rule_id int,tax_rate numeric,tax_amount numeric,tax_treatment text,unique(source_project,source_payment_id,event_type));
       create table public.sales_document_lines(id int primary key,document_id int,product_id int,name text,description text,quantity numeric,unit_price numeric,subtotal numeric,sales_uom_id int,base_qty numeric,meta jsonb,product_scope text,service_scope text);
       insert into public.portal_company_members values(42,1,true);
@@ -643,6 +644,20 @@ test("CP-011 billing handlers exercise reservation, settlement, replay and rollb
       const event=(await fixture.query("select source_payment_id,company_id,sales_document_id,amount::text,currency,payment_method,payment_provider,provider_reference,correlation_id from public.customer_payment_finance_events")).rows;
       assert.deepEqual(event,[{source_payment_id:mp.body.payment.id,company_id:1,sales_document_id:104,amount:"40.00",currency:"IDR",payment_method:"portal_manual",payment_provider:"portal_manual",provider_reference:"cp019d-manual-event",correlation_id:"customer_portal:payment:"+mp.body.payment.id+":payment_confirmed"}]);
       console.log("CP019D_MANUAL_FINANCE_EVENT_ATOMIC_REPLAY_ROLLBACK_PASS");
+      // CP-021: actual producer, immutable issuance event and rollback before any payment.
+      await fixture.query(await readFile(new URL("../../docs/cp021-customer-portal-invoice-event-DRAFT.sql",import.meta.url),"utf8"));
+      await fixture.query("insert into public.sales_documents(id,doc_number,kind,status,invoice_status,payment_status,amount_paid,customer_id,customer_name,total_amount,grand_total,company_id,product_scope,tax_rate_id,tax_treatment,tax_amount) values(106,'CP021-ISSUE','invoice','confirmed','to_invoice','unpaid',0,42,'Fixture owner',90,100,1,'goods',44,'exclusive',10)");
+      const issue=()=>call(handleAdminInvoices,{request:{method:"POST",body:{action:"mark_invoiced"}},user:admin,invoiceId:106});
+      await fixture.query("alter table public.customer_portal_invoice_finance_events add constraint fixture_failure check(gross_amount<0)");
+      await assert.rejects(issue(),{statusCode:409});
+      assert.equal((await fixture.query("select invoice_status from public.sales_documents where id=106")).rows[0].invoice_status,"to_invoice");
+      await fixture.query("alter table public.customer_portal_invoice_finance_events drop constraint fixture_failure");
+      assert.equal((await issue()).status,200);
+      assert.equal((await issue()).status,200);
+      assert.deepEqual((await fixture.query("select sales_document_id,company_id,correlation_id,gross_amount::text from public.customer_portal_invoice_finance_events")).rows,[{sales_document_id:106,company_id:1,correlation_id:"customer_portal:invoice:106:issued",gross_amount:"100.00"}]);
+      assert.equal((await fixture.query("select count(*)::int n from public.payments where ref_id=106 and ref_kind='sales'")).rows[0].n,0);
+      await assert.rejects(fixture.query("update public.customer_portal_invoice_finance_events set gross_amount=101"),/CP021_INVOICE_EVENT_IMMUTABLE/);
+      console.log("CP021_PORTAL_ISSUE_UNPAID_IMMUTABLE_ROLLBACK_PASS");
       // Source-side cancellation is owned by the paired Finance Owner PR.
       // Simulate its committed document status here, not an actual refund.
       await fixture.query("insert into public.sales_documents(id,doc_number,kind,status,invoice_status,payment_status,amount_paid,customer_id,customer_name,total_amount,grand_total,company_id) values(105,'CP020-CANCEL','invoice','cancelled','invoiced','unpaid',0,42,'Fixture owner',100,100,1)");
@@ -655,7 +670,7 @@ test("CP-011 billing handlers exercise reservation, settlement, replay and rollb
       const list=await call(handleCustomerInvoices,{request:{method:"GET"},user:customer});
       assert.equal(list.body.find(i=>i.id===105).status,"cancelled");
       console.log("CP020_PORTAL_CANCELLED_INVOICE_READ_ONLY_PAYMENT_DENIED_PASS");
-    }finally{delete process.env.CUSTOMER_PORTAL_FINANCE_MODE;await fixture.query("drop table public.customer_portal_payment_refunds,public.customer_portal_credit_notes,public.customer_payment_finance_events,public.tax_rules,public.sales_document_lines")}
+    }finally{delete process.env.CUSTOMER_PORTAL_FINANCE_MODE;await fixture.query("drop table if exists public.customer_portal_invoice_finance_events; drop function if exists public.cp021_protect_invoice_event(); drop table public.customer_portal_payment_refunds,public.customer_portal_credit_notes,public.customer_payment_finance_events,public.tax_rules,public.sales_document_lines")}
 
     console.log("CP-019 exact proof, gateway pending, DP and full payment, duplicate approval, rollback, AR reconciliation PASS");
     }
