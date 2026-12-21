@@ -315,11 +315,12 @@ function actor(user, actorType = "admin") {
   };
 }
 
-async function accessibleCompanyIds(user, db = query) {
+async function accessibleCompanyIds(user, db = query, lock = false) {
   const result = await db(
     `select company_id
        from public.portal_company_members
-      where portal_customer_id = $1 and is_active = true and company_id is not null`,
+      where portal_customer_id = $1 and is_active = true and company_id is not null
+      ${lock ? "order by company_id for share" : ""}`,
     [user.id],
   );
   return result.rows.map((row) => Number(row.company_id)).filter(Number.isInteger);
@@ -361,7 +362,7 @@ async function loadPo(poId, user, { client = query, forUpdate = false, isAdmin =
     return result.rows[0];
   }
 
-  const companyIds = await accessibleCompanyIds(user, client === query ? query : client);
+  const companyIds = await accessibleCompanyIds(user, client, forUpdate);
   const result = await client(
     `select po.*, r.rfq_number, r.portal_customer_id, r.buyer_email, r.buyer_name,
             r.delivery_address, r.buyer_phone
@@ -393,7 +394,7 @@ async function loadShipment(shipmentId, user, { client = query, forUpdate = fals
     return result.rows[0];
   }
 
-  const companyIds = await accessibleCompanyIds(user, client === query ? query : client);
+  const companyIds = await accessibleCompanyIds(user, client, forUpdate);
   const result = await client(
     `select s.*, po.po_number, po.status as po_status, po.rfq_id,
             r.portal_customer_id, r.buyer_email, r.buyer_name
@@ -1120,6 +1121,10 @@ async function createGoodsReceipt({ shipmentId, body, request, user, isAdmin }) 
   if (!["full", "partial", "rejected"].includes(receiptType)) fail(400, "Receipt type tidak valid.");
   const items = Array.isArray(body.items) ? body.items : [];
   if (!items.length) fail(400, "Goods receipt harus memiliki item.");
+  const shipmentItemIds = items.map(item => integer(item?.shipmentItemId, "Shipment item"));
+  if (new Set(shipmentItemIds).size !== shipmentItemIds.length) {
+    fail(400, "Shipment item tidak boleh dikirim lebih dari sekali dalam satu goods receipt.");
+  }
 
   return withTransaction(async (db) => {
     const shipment = await loadShipment(shipmentId, user, { client: db, forUpdate: true, isAdmin });
