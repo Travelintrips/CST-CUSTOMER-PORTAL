@@ -134,9 +134,8 @@ function normalizePaymentTerm(value) {
 
 function normalizeDpPercent(value) {
   const parsed = Number(value);
-  return Number.isFinite(parsed) && parsed > 0 && parsed < 100
-    ? Number(parsed.toFixed(2))
-    : null;
+  const rounded = Number(parsed.toFixed(2));
+  return Number.isFinite(parsed) && rounded > 0 && rounded < 100 ? rounded : null;
 }
 
 function paymentTermLabel(code, dpPercent = null) {
@@ -208,8 +207,9 @@ function requiredBeforeHandover(po, totals) {
 
 async function assertHandoverPaymentSatisfied(po, db) {
   const code = po.payment_term_code ?? normalizePaymentTerm(po.payment_terms_snapshot);
-  if (!code) {
-    fail(409, "Syarat pembayaran belum ditetapkan. Handover/pengiriman diblokir.");
+  if (!Object.hasOwn(PAYMENT_TERM_LABELS,code) ||
+      (code === "dp_after_receipt" && !normalizeDpPercent(po.payment_dp_percent))) {
+    fail(409, "Syarat pembayaran belum ditetapkan atau tidak valid. Handover/pengiriman diblokir.");
   }
   if (!["prepaid", "dp_after_receipt"].includes(code)) return;
   const totals = await paymentTotals(po, db);
