@@ -152,7 +152,7 @@ test("CP-011 billing handlers exercise reservation, settlement, replay and rollb
     const preflight=await http(invoices+"/102/payments",{method:"OPTIONS",headers:{Origin:"http://127.0.0.1:5000","Access-Control-Request-Method":"POST","Access-Control-Request-Headers":"authorization,content-type,idempotency-key"}});
     assert.equal(preflight.status,204);
     assert.equal(preflight.headers.get("access-control-allow-origin"),"http://127.0.0.1:5000");
-    assert.ok(preflight.headers.get("access-control-allow-headers").toLowerCase().split(/,\\s*/).includes("idempotency-key"));
+    assert.ok(preflight.headers.get("access-control-allow-headers").toLowerCase().split(",").map(value=>value.trim()).includes("idempotency-key"));
     assert.equal((await http(invoices,{headers:{Origin:"https://untrusted.invalid"}})).status,403);
     assert.equal((await http(invoices)).status,401);
     assert.equal((await http(invoices,{jwt:aToken+"x"})).status,401);
