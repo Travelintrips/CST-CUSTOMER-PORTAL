@@ -429,7 +429,7 @@ test("distributed limiter protects all existing auth and public call sites", () 
   assert.ok(index.includes("!await publicTrackingByOrder(orderNumber)"));
 });
 
-import { moneyCents, centsAsDecimal, invoiceBalance, reserveInvoiceAmount, confirmInvoiceAmount, validatePaymentReplay } from "../../server/billing-money.mjs";
+import { moneyCents, centsAsDecimal, invoiceBalance, reserveInvoiceAmount, confirmInvoiceAmount, validatePaymentReplay, isPortalManualPayment } from "../../server/billing-money.mjs";
 
 test("billing money requires exact nonnegative fixed-point values and positive payment amount", () => {
   assert.equal(moneyCents("123.45"), 12345n);
@@ -621,4 +621,29 @@ test("CP-011 payment ownership is copied from the authorized invoice and checked
   assert.ok(admin.indexOf("requirePaymentCompanyMatch(payment, invoice)") < admin.indexOf("if (payment.status === nextStatus)"));
   assert.ok(admin.includes("loadPaymentTotals(db, invoice.id, invoice.company_id)"));
   assert.ok(source.split("export async function handleCustomerPayments")[1].includes("p.company_id is not distinct from s.company_id"));
+});
+
+test("CP-011 exact money range agrees with the shared NUMERIC(14,2) schema", () => {
+  assert.equal(moneyCents("999999999999.99"),99999999999999n);
+  assert.equal(centsAsDecimal(99999999999999n),"999999999999.99");
+  assert.throws(()=>moneyCents("1000000000000.00"),{statusCode:400});
+  assert.throws(()=>moneyCents("1000000000000.00",{database:true}),{statusCode:409});
+  assert.throws(()=>centsAsDecimal(100000000000000n),{statusCode:409});
+});
+
+test("CP-011 manual payment provenance cannot be inferred from a gateway enum or chosen method", () => {
+  const manual = {ref_id:101,provider:"paylabs",provider_merchant_trade_no:"fixture-key",provider_order_id:"portal-101-fixture-key",payment_url:null,raw:{source:"customer_portal",idempotencyKey:"fixture-key"}};
+  assert.equal(isPortalManualPayment(manual),true);
+  for (const altered of [
+    {raw:null}, {raw:{source:"provider",idempotencyKey:"fixture-key"}},
+    {raw:{source:"customer_portal",idempotencyKey:"other-key"}},
+    {provider_order_id:"gateway-id"}, {ref_id:102},
+    {payment_url:"https://example.invalid/payment"}, {provider_merchant_trade_no:"other-key"},
+  ]) assert.equal(isPortalManualPayment({...manual,...altered}),false);
+  const source = readFileSync(new URL("../../server/billing-operations.mjs",import.meta.url),"utf8");
+  const customer = source.split("export async function handleCustomerInvoices")[1].split("export async function handleAdminInvoices")[0];
+  assert.ok(customer.indexOf("!isPortalManualPayment(existing.rows[0])") < customer.indexOf("validatePaymentReplay(existing.rows[0]"));
+  const admin = source.split("export async function handleAdminPayments")[1].split("export async function handleCustomerPayments")[0];
+  assert.ok(admin.indexOf("!isPortalManualPayment(payment)") < admin.indexOf("const updatedPayment = await db("));
+  assert.ok(admin.includes("p.company_id, p.raw"));
 });
