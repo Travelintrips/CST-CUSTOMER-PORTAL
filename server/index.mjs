@@ -376,26 +376,27 @@ async function findPortalUser(id) {
   return result.rows[0] ?? null;
 }
 
+async function resolveSessionUser(session) {
+  if (!session) return null;
+  const user = await findPortalUser(session.id);
+  if (!user || !["active", null, undefined].includes(user.account_status)) return null;
+  // A signature alone does not prove the account or privileges are still current.
+  if (
+    String(session.email ?? "").trim().toLowerCase() !== String(user.email ?? "").trim().toLowerCase()
+    || String(session.role ?? "") !== String(user.role ?? "")
+    || Number(session.authVersion ?? 0) !== Number(user.auth_version ?? 0)
+  ) return null;
+  return user;
+}
+
 async function requireUser(request, response) {
   const session = getSession(request);
   if (!session) {
     sendError(response, 401, "Authentication required.");
     return null;
   }
-
-  const user = await findPortalUser(session.id);
-  if (!user || !["active", null, undefined].includes(user.account_status)) {
-    sendError(response, 401, "Session is no longer valid.");
-    return null;
-  }
-  // Authorization claims in the signed token are only hints. Always require
-  // the current database identity to match so email/role changes invalidate
-  // older bearer tokens instead of preserving stale privileges for 7 days.
-  if (
-    String(session.email ?? "").trim().toLowerCase() !== String(user.email ?? "").trim().toLowerCase()
-    || String(session.role ?? "") !== String(user.role ?? "")
-    || Number(session.authVersion ?? 0) !== Number(user.auth_version ?? 0)
-  ) {
+  const user = await resolveSessionUser(session);
+  if (!user) {
     sendError(response, 401, "Session is no longer valid.");
     return null;
   }
@@ -830,7 +831,7 @@ async function handleSetCookie(request, response) {
   const authorization = request.headers.authorization ?? "";
   const token = authorization.startsWith("Bearer ") ? authorization.slice(7).trim() : "";
   const session = verifySession(token);
-  if (!session) {
+  if (!await resolveSessionUser(session)) {
     sendError(response, 401, "Invalid session token.");
     return;
   }
