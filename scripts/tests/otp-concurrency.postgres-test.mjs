@@ -29,6 +29,38 @@ test("CP-010 OTP consumption is single-use and expired newer challenges block fa
       await a.query("update public."+table+" set expires_at=now() where id=$1",[newer]);
       assert.equal((await b.query(sql,params(old))).rowCount,0);
       assert.equal((await b.query(sql,params(newer))).rowCount,0);
+      if (table === "wa_otp_codes") {
+        const login = source.split("export async function handleWaLogin")[1].split("export async function handleWaRegister")[0];
+        const register = source.split("export async function handleWaRegister")[1].split("export async function handleWaTrustedLogin")[0];
+        const claimSql = handler => {
+          const start = handler.indexOf("update public.wa_otp_codes");
+          assert.ok(start >= 0);
+          return handler.slice(start, handler.indexOf("`", start));
+        };
+        const loginSql = claimSql(login);
+        const registerSql = claimSql(register);
+        const seed = async (purpose, hash, expired = false) => {
+          const result = await a.query("insert into public.wa_otp_codes (phone,purpose,verified,verify_token_hash,expires_at) values ('620000',$1,true,$2,clock_timestamp()+($3 * interval '1 minute')) returning id", [purpose,hash,expired ? -1 : 5]);
+          return result.rows[0].id;
+        };
+        const raceId = await seed("login","race-hash");
+        const claims = await Promise.all([a.query(loginSql,[raceId,"race-hash"]),b.query(registerSql,["race-hash"])]);
+        assert.equal(claims.reduce((n,r)=>n+r.rowCount,0),1);
+        const wrongPurpose = await seed("other","wrong-purpose");
+        assert.equal((await a.query(loginSql,[wrongPurpose,"wrong-purpose"])).rowCount,0);
+        assert.equal((await b.query(registerSql,["wrong-purpose"])).rowCount,0);
+        const expired = await seed("login","expired-hash",true);
+        assert.equal((await a.query(loginSql,[expired,"expired-hash"])).rowCount,0);
+        assert.equal((await b.query(registerSql,["expired-hash"])).rowCount,0);
+        const rollbackId = await seed("login","rollback-hash");
+        await a.query("begin");
+        try {
+          assert.equal((await a.query(loginSql,[rollbackId,"rollback-hash"])).rowCount,1);
+        } finally {
+          await a.query("rollback");
+        }
+        assert.equal((await b.query(registerSql,["rollback-hash"])).rowCount,1);
+      }
       await a.query("drop table public."+table);
     }
   } finally { await Promise.allSettled(clients.map(c=>c.end())); }
