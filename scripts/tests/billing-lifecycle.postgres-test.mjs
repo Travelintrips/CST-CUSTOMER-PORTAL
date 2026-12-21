@@ -552,6 +552,13 @@ test("CP-011 billing handlers exercise reservation, settlement, replay and rollb
     assert.equal((await fixture.query("select payment_status from public.mkt_purchase_orders where id=903")).rows[0].payment_status,"paid");
     assert.equal((await fixture.query("select sum(ocr_amount)::int n from public.mkt_po_payment_proofs where po_id=903 and review_status='approved'")).rows[0].n,100);
     assert.equal((await fixture.query("select count(*)::int n from public.activity_logs where mkt_purchase_order_id=903 and action in ('po_payment_verified','po_payment_partially_verified')")).rows[0].n,2);
+    // A paid replay must not acknowledge an inconsistent invoice as reconciled.
+    const paidInvoicePayment=(await fixture.query("select id from public.payments where ref_kind='sales' and ref_id=101 and status='paid' order by id limit 1")).rows[0].id;
+    await fixture.query("update public.sales_documents set amount_paid=99 where id=101");
+    await assert.rejects(settle(paidInvoicePayment),{statusCode:409});
+    assert.equal((await fixture.query("select amount_paid from public.sales_documents where id=101")).rows[0].amount_paid,"99.00");
+    await fixture.query("update public.sales_documents set amount_paid=100 where id=101");
+    assert.equal((await settle(paidInvoicePayment)).body.replayed,true);
     // No GL schema assumed: verify recorded AR totals against actual paid rows.
     const reconciled=(await fixture.query(`select s.id,s.amount_paid::numeric=coalesce(sum(p.amount) filter(where p.status='paid' and p.company_id is not distinct from s.company_id),0) as matches
       from public.sales_documents s left join public.payments p on p.ref_kind='sales' and p.ref_id=s.id group by s.id order by s.id`)).rows;
