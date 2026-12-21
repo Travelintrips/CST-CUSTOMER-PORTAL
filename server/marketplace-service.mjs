@@ -337,7 +337,7 @@ async function quoteDetail(db, quoteId) {
   const quote = result.rows[0];
   if (!quote) return null;
   const lines = await db(
-    `select ql.*, rl.item_name, rl.requested_qty, rl.item_unit
+    `select ql.*, rl.rfq_id as line_rfq_id, rl.item_name, rl.requested_qty, rl.item_unit
        from public.mkt_vendor_quote_lines ql
        join public.mkt_rfq_lines rl on rl.id = ql.rfq_line_id
       where ql.quote_id = $1 order by rl.sort_order, ql.id`,
@@ -345,6 +345,7 @@ async function quoteDetail(db, quoteId) {
   );
   const mappedLines = lines.rows.map((row) => ({
     rfqLineId: Number(row.rfq_line_id),
+    lineRfqId: Number(row.line_rfq_id),
     itemName: row.item_name,
     requestedQty: row.requested_qty,
     offeredQty: row.offered_qty,
@@ -479,14 +480,31 @@ async function poDetail(db, poId, { customerView = false } = {}) {
 
 async function createPo(db, rfq, quote, user) {
   const existing = await db("select id from public.mkt_purchase_orders where rfq_id = $1 for update", [rfq.id]);
-  if (existing.rows[0]) return Number(existing.rows[0].id);
+  if (existing.rows[0]) fail(409, "RFQ sudah memiliki PO sebelum persetujuan. Rekonsiliasi diperlukan.");
   const details = await quoteDetail(db, quote.id);
   if (!details || !details.lines.length) fail(409, "Quotation belum memiliki line yang valid.");
   const vendor = (await db("select id, name, address from public.suppliers where id = $1", [quote.vendor_id])).rows[0];
   if (!vendor) fail(409, "Vendor quotation tidak ditemukan.");
-  const total = details.lines.reduce((sum, line) => sum + Number(line.dealSubtotal ?? 0), 0);
+  // The proposal is a frozen IDR price snapshot. Reject inconsistent or foreign
+  // lines rather than issuing a PO with ambiguous quantities or totals.
+  const seen = new Set();
+  let totalCents = 0;
+  for (const line of details.lines) {
+    const qty = Number(line.offeredQty), price = Number(line.dealUnitPrice), subtotal = Number(line.dealSubtotal);
+    const cents = Math.round(subtotal * 100);
+    if (line.lineRfqId !== Number(rfq.id) || seen.has(line.rfqLineId) ||
+        line.currency !== "IDR" || ![qty,price,subtotal].every(Number.isFinite) ||
+        qty <= 0 || price <= 0 || subtotal <= 0 || !Number.isSafeInteger(cents) ||
+        Math.abs(qty * price - subtotal) > 0.00501) {
+      fail(409, "Line quotation tidak konsisten. Periksa RFQ, kuantitas, mata uang dan harga deal.");
+    }
+    seen.add(line.rfqLineId);
+    totalCents += cents;
+  }
+  if (!Number.isSafeInteger(totalCents) || totalCents <= 0) fail(409,"Total quotation tidak valid.");
+  const total = totalCents / 100;
   const paymentTermCode = quote.payment_term_code ?? normalizePaymentTerm(quote.payment_terms);
-  if (!paymentTermCode) fail(409, "Quotation belum memiliki syarat pembayaran yang valid.");
+  if (!Object.hasOwn(PAYMENT_TERM_LABELS, paymentTermCode)) fail(409, "Quotation belum memiliki syarat pembayaran yang valid.");
   const paymentDpPercent = paymentTermCode === "dp_after_receipt"
     ? (normalizeDpPercent(quote.payment_dp_percent) ?? dpPercentFromTerm(quote.payment_terms))
     : null;
@@ -534,7 +552,7 @@ async function createPo(db, rfq, quote, user) {
     await db(
       `insert into public.mkt_purchase_order_lines (po_id, item_name, qty, unit, unit_price, subtotal, notes)
        values ($1,$2,$3,$4,$5,$6,$7)`,
-      [poId, line.itemName, line.offeredQty, null, line.dealUnitPrice, line.dealSubtotal, line.notes],
+      [poId, line.itemName, line.offeredQty, line.unit, line.dealUnitPrice, line.dealSubtotal, line.notes],
     );
   }
   return poId;
@@ -712,9 +730,9 @@ async function customerDecision(user, rfqId, approved, reason = null, idempotenc
       const existingPo = (await db(
         `select id, po_number, vendor_id
            from public.mkt_purchase_orders
-          where rfq_id=$1
-          order by id desc limit 1`,
-        [rfq.id],
+          where rfq_id=$1 and quote_id=$2 and company_id is not distinct from $3
+          order by id desc limit 2`,
+        [rfq.id,rfq.winning_quote_id,rfq.company_id],
       )).rows[0];
       if (existingPo) {
         return {
@@ -731,7 +749,7 @@ async function customerDecision(user, rfqId, approved, reason = null, idempotenc
     }
     if (rfq.status !== "customer_review" || !rfq.proposed_quote_id) fail(409, "RFQ belum menunggu keputusan customer.");
     const quote = (await db("select * from public.mkt_vendor_quotes where id=$1 and rfq_id=$2 for update", [rfq.proposed_quote_id, rfq.id])).rows[0];
-    if (!quote) fail(409, "Quotation yang diajukan tidak ditemukan.");
+    if (!quote || !["submitted","selected"].includes(quote.status)) fail(409, "Quotation yang diajukan tidak tersedia untuk keputusan customer.");
     if (!approved) {
       await db("update public.mkt_rfqs set status='quoted', approval_status='rejected', approval_resolved_at=now(), proposed_quote_id=null, updated_at=now() where id=$1", [rfq.id]);
       const changed = await db(
@@ -768,9 +786,11 @@ async function customerDecision(user, rfqId, approved, reason = null, idempotenc
       return { status: "quoted", rejected: true };
     }
     const poId = await createPo(db, rfq, quote, user);
-    await db("update public.mkt_vendor_quotes set status='selected', updated_at=now() where id=$1 and status in ('submitted','selected')", [quote.id]);
+    const selected = await db("update public.mkt_vendor_quotes set status='selected', updated_at=now() where id=$1 and rfq_id=$2 and status in ('submitted','selected')", [quote.id,rfq.id]);
+    if (selected.rowCount !== 1) fail(409,"Quotation sudah berubah.");
     await db("update public.mkt_vendor_quotes set status='rejected', updated_at=now() where rfq_id=$1 and id<>$2 and status not in ('rejected','expired','withdrawn')", [rfq.id, quote.id]);
-    await db("update public.mkt_rfqs set status='awarded', approval_status='approved', approval_resolved_at=now(), winning_quote_id=$1, winner_selected_at=now(), winner_selected_by=$2, updated_at=now() where id=$3 and status='customer_review'", [quote.id, String(user.id), rfq.id]);
+    const awarded = await db("update public.mkt_rfqs set status='awarded', approval_status='approved', approval_resolved_at=now(), winning_quote_id=$1, winner_selected_at=now(), winner_selected_by=$2, updated_at=now() where id=$3 and status='customer_review' and proposed_quote_id=$1", [quote.id, String(user.id), rfq.id]);
+    if (awarded.rowCount !== 1) fail(409,"RFQ berubah sebelum persetujuan.");
     await writeEvent(db, { rfqId: rfq.id, quoteId: quote.id, poId, user, actorType: "customer", action: "customer_approved_quote", oldValue: { status: rfq.status }, newValue: { status: "awarded", poId }, description: "Quotation disetujui customer dan PO dibuat" }, `rfq:${rfq.id}:customer-approve`);
     await customerNotification(db, rfq, `rfq-${rfq.id}-po-created`, "purchase_order_created", "Purchase Order dibuat", "Quotation disetujui dan Purchase Order telah dibuat.", { quoteId: quote.id, poId });
     await notifyAdmins(db, {
@@ -932,8 +952,10 @@ async function handleVendorQuote(request, response, pathname, body) {
   }
   let resultingStatus = quote.status;
   await withTransaction(async (db) => {
+    const lockedRfq = await loadAdminRfq(quote.rfq_id,{client:db,forUpdate:true});
     const lockedQuote = await loadQuote(db, true);
-    if (!lockedQuote) fail(404, "Link quotation tidak ditemukan.");
+    if (!lockedQuote || Number(lockedQuote.rfq_id) !== Number(lockedRfq.id)) fail(404, "Link quotation tidak ditemukan.");
+    if (RFQ_TERMINAL.has(lockedRfq.status)) fail(409,"RFQ sudah terminal.");
     const lockedExpired = lockedQuote.valid_until && new Date(lockedQuote.valid_until) < new Date();
     if (lockedExpired && !["submitted", "selected"].includes(lockedQuote.status)) fail(410, "Link quotation sudah kedaluwarsa.");
     const rfqLineIds = new Set((await db(
@@ -1132,8 +1154,12 @@ async function handleAdminMarketplace(request, response, pathname, body, user) {
     }
     if (request.method === "PUT") {
       await withTransaction(async (db) => {
+        const rfq = await loadAdminRfq(rfqId,{client:db,forUpdate:true});
         const q = (await db("select * from public.mkt_vendor_quotes where id=$1 and rfq_id=$2 for update", [quoteId, rfqId])).rows[0];
         if (!q) fail(404, "Quotation tidak ditemukan.");
+        if (!["quoted","quoting"].includes(rfq.status) || q.status !== "submitted") {
+          fail(409,"Harga proposal sudah terkunci. Gunakan proses revisi quotation.");
+        }
          if (body.expectedUpdatedAt && q.updated_at && new Date(body.expectedUpdatedAt).getTime() !== new Date(q.updated_at).getTime()) {
            fail(409, "Quotation berubah oleh proses lain. Muat ulang lalu coba lagi.");
          }
