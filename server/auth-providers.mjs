@@ -1505,45 +1505,50 @@ export async function handleWaLogin(request, response) {
   const verifyToken = typeof body.verifyToken === "string" ? body.verifyToken : "";
   if (!verifyToken) throw errorWithStatus(400, "Token verifikasi diperlukan.");
   const tokenHash = hashToken(verifyToken);
-  const challengeResult = await query(
-    `select id, phone, expires_at
-       from public.wa_otp_codes
-      where verify_token_hash = $1 and verified = true
-      limit 1`,
-    [tokenHash],
-  );
-  const challenge = challengeResult.rows[0];
-  if (!challenge || new Date(challenge.expires_at).getTime() <= Date.now()) {
-    throw errorWithStatus(400, "Token verifikasi tidak valid atau kadaluarsa.");
-  }
-  const users = await findUserByPhone(challenge.phone);
-  if (!users.length) {
+  const rememberDays = Number(body.rememberDays);
+  const completed = await withTransaction(async (dbQuery) => {
+    const challengeResult = await dbQuery(
+      `select id, phone, expires_at
+         from public.wa_otp_codes
+        where verify_token_hash = $1 and verified = true and purpose = 'login'
+          and expires_at > clock_timestamp()
+        limit 1 for update`,
+      [tokenHash],
+    );
+    const challenge = challengeResult.rows[0];
+    if (!challenge) throw errorWithStatus(400, "Token verifikasi tidak valid atau kadaluarsa.");
+    const users = await findUserByPhone(challenge.phone, dbQuery);
+    // Preserve the token when the phone needs the registration flow.
+    if (!users.length) return { notRegistered: true };
+    if (users.length > 1) throw errorWithStatus(409, "Akun ambigu untuk nomor ini. Hubungi admin.");
+    if (!accountIsUsable(users[0])) throw errorWithStatus(403, "Akun tidak aktif dan tidak dapat digunakan.");
+    const consumed = await dbQuery(
+      `update public.wa_otp_codes
+          set verify_token = null, verify_token_hash = null, expires_at = now()
+        where id = $1 and verify_token_hash = $2 and verified = true
+          and purpose = 'login' and expires_at > clock_timestamp()
+        returning id`,
+      [challenge.id, tokenHash],
+    );
+    if (!consumed.rows[0]) throw errorWithStatus(400, "Token verifikasi sudah digunakan atau kadaluarsa.");
+    await linkIdentity(users[0].id, "whatsapp", challenge.phone, dbQuery);
+    let deviceToken;
+    if (Number.isFinite(rememberDays) && rememberDays > 0 && rememberDays <= 90) {
+      deviceToken = crypto.randomBytes(32).toString("hex");
+      const deviceHash = hashToken(deviceToken);
+      await dbQuery(
+        `insert into public.trusted_devices (phone, device_token, device_token_hash, expires_at)
+         values ($1, $2, $2, now() + ($3 * interval '1 day'))`,
+        [challenge.phone, deviceHash, rememberDays],
+      );
+    }
+    return { result: await loginUser(users[0]), deviceToken };
+  });
+  if (completed.notRegistered) {
     json(response, 404, { message: "Nomor HP belum terdaftar.", notRegistered: true });
     return;
   }
-  if (users.length > 1) throw errorWithStatus(409, "Akun ambigu untuk nomor ini. Hubungi admin.");
-  await linkIdentity(users[0].id, "whatsapp", challenge.phone);
-  const consumed = await query(
-    `update public.wa_otp_codes
-        set verify_token = null, verify_token_hash = null, expires_at = now()
-      where id = $1 and verify_token_hash = $2 and verified = true and expires_at > now()
-      returning id`,
-    [challenge.id, tokenHash],
-  );
-  if (!consumed.rows[0]) throw errorWithStatus(400, "Token verifikasi sudah digunakan.");
-  const result = await loginUser(users[0]);
-  let deviceToken;
-  const rememberDays = Number(body.rememberDays);
-  if (Number.isFinite(rememberDays) && rememberDays > 0 && rememberDays <= 90) {
-    deviceToken = crypto.randomBytes(32).toString("hex");
-    const deviceHash = hashToken(deviceToken);
-    await query(
-      `insert into public.trusted_devices (phone, device_token, device_token_hash, expires_at)
-       values ($1, $2, $2, now() + ($3 * interval '1 day'))`,
-      [challenge.phone, deviceHash, rememberDays],
-    );
-  }
-  json(response, 200, { ...result, deviceToken }, { "Set-Cookie": sessionCookies(result.token) });
+  json(response, 200, { ...completed.result, deviceToken: completed.deviceToken }, { "Set-Cookie": sessionCookies(completed.result.token) });
 }
 
 export async function handleWaRegister(request, response) {
