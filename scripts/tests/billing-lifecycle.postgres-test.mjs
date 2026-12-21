@@ -31,7 +31,10 @@ test("CP-011 billing handlers exercise reservation, settlement, replay and rollb
       begin;
       create type public.payment_status as enum ('pending','paid','expired','cancelled','failed');
       create type public.sales_payment_status as enum ('unpaid','partial','paid');
-      create type public.payment_ref_kind as enum ('logistic','purchase');
+      create type public.payment_ref_kind as enum ('sales','purchase','logistic','trucking');
+      create type public.sales_doc_kind as enum ('quote','order');
+      create type public.sales_doc_status as enum ('draft','sent','confirmed','done','cancelled');
+      create type public.sales_invoice_status as enum ('none','to_invoice','invoiced');
       create type public.payment_provider as enum ('paylabs');
       create type public.mkt_rfq_status as enum ('draft','submitted','cancelled','customer_review','quoted','awarded','quoting','expired');
       create table public.mkt_rfqs(id int primary key,rfq_number text,status public.mkt_rfq_status,company_id int,portal_customer_id int,buyer_email text,created_at timestamptz default now(),
@@ -69,7 +72,7 @@ test("CP-011 billing handlers exercise reservation, settlement, replay and rollb
         (603,'LOG-B',42,8,'a@example.invalid','pending_customer_approval',100,3,'pending');
       insert into public.mkt_gateway_payments values(1,'logistic',602,'paylabs','pending');
       create table public.sales_documents (
-        id int primary key, doc_number text, kind text, status text, invoice_status text,
+        id int primary key, doc_number text, kind public.sales_doc_kind, status public.sales_doc_status, invoice_status public.sales_invoice_status,
         payment_status public.sales_payment_status, amount_paid numeric(14,2),
         customer_id int, customer_name text, total_amount numeric(14,2), grand_total numeric(14,2),
         company_id int,due_date date,invoice_number text,invoice_date date,created_at timestamptz default now(),
@@ -77,10 +80,10 @@ test("CP-011 billing handlers exercise reservation, settlement, replay and rollb
         proof_uploaded_at timestamptz,proof_remarks text
       );
       create table public.payments (
-        id serial primary key,ref_kind text,ref_id int,ref_doc_number text,amount numeric(14,2),
-        status public.payment_status,provider text,company_id int,provider_order_id text,
+        id serial primary key,ref_kind public.payment_ref_kind,ref_id int,ref_doc_number text,amount numeric(14,2),
+        status public.payment_status,provider public.payment_provider,company_id int,provider_order_id text,
         provider_merchant_trade_no text unique,payment_method text,payment_url text,raw jsonb,
-        expired_at timestamptz,paid_at timestamptz,created_at timestamptz default now(),updated_at timestamptz default now()
+        expired_at timestamp,paid_at timestamp,created_at timestamp default now(),updated_at timestamp default now()
       );
       create table public.portal_customers(id int primary key,role text,account_status text,name text,email text,phone text,company text,customer_type text,auth_version int default 0,avatar_url text,created_at timestamptz default now(),password_hash text);
       create table public.portal_company_members(portal_customer_id int,company_id int,is_active boolean,id serial primary key,buyer_role text default 'requester',approval_level int);
@@ -102,8 +105,8 @@ test("CP-011 billing handlers exercise reservation, settlement, replay and rollb
       insert into public.portal_customers(id,role,account_status,name,email) values(42,'customer','active','Fixture A','a@example.invalid'),(43,'customer','active','Fixture B','b@example.invalid'),(1,'admin','active','Fixture admin','admin@example.invalid');
       insert into public.portal_company_members values(42,7,true),(43,8,true);
       insert into public.sales_documents(id,doc_number,kind,status,invoice_status,payment_status,amount_paid,customer_id,customer_name,total_amount,grand_total,company_id)
-      values(101,'FIX-101','invoice','confirmed','invoiced','unpaid',0,42,'Fixture',100,100,7),
-            (102,'FIX-102','invoice','confirmed','invoiced','unpaid',0,43,'Other',100,100,8);
+      values(101,'FIX-101','order','confirmed','invoiced','unpaid',0,42,'Fixture',100,100,7),
+            (102,'FIX-102','order','confirmed','invoiced','unpaid',0,43,'Other',100,100,8);
       commit;
     `);
     created = true;
@@ -597,7 +600,7 @@ test("CP-011 billing handlers exercise reservation, settlement, replay and rollb
       create table public.sales_document_lines(id int primary key,document_id int,product_id int,name text,description text,quantity numeric,unit_price numeric,subtotal numeric,sales_uom_id int,base_qty numeric,meta jsonb,product_scope text,service_scope text);
       insert into public.portal_company_members values(42,1,true);
       insert into public.sales_documents(id,doc_number,kind,status,invoice_status,payment_status,amount_paid,customer_id,customer_name,total_amount,grand_total,company_id)
-        values(103,'CP019C-REFUND','invoice','confirmed','invoiced','unpaid',0,42,'Fixture owner',100,100,1);
+        values(103,'CP019C-REFUND','order','confirmed','invoiced','unpaid',0,42,'Fixture owner',100,100,1);
     `);
     try{
       const original=await reserve("cp019c-refunded-original","100.00",customer,103);
@@ -627,14 +630,20 @@ test("CP-011 billing handlers exercise reservation, settlement, replay and rollb
       assert.equal((await settle(replacement.body.payment.id)).status,200);
       assert.deepEqual((await fixture.query("select amount_paid,payment_status from public.sales_documents where id=103")).rows[0],{amount_paid:"80.00",payment_status:"paid"});
       console.log("CP019D_PORTAL_PARTIAL_REFUND_CREDIT_NOTE_NET_AR_REPLAY_COMPANY_PASS");
-      await fixture.query("insert into public.sales_documents(id,doc_number,kind,status,invoice_status,payment_status,amount_paid,customer_id,customer_name,total_amount,grand_total,company_id,product_scope,tax_rate_id,tax_treatment,tax_amount) values(104,'CP019D-MANUAL','invoice','confirmed','invoiced','unpaid',0,42,'Fixture owner',90,100,1,'goods',44,'exclusive',10)");
+      await fixture.query("insert into public.sales_documents(id,doc_number,kind,status,invoice_status,payment_status,amount_paid,customer_id,customer_name,total_amount,grand_total,company_id,product_scope,tax_rate_id,tax_treatment,tax_amount) values(104,'CP019D-MANUAL','order','confirmed','invoiced','unpaid',0,42,'Fixture owner',90,100,1,'goods',44,'exclusive',10)");
       const mp=await reserve("cp019d-manual-event","40.00",customer,104);
       assert.equal(mp.status,201);
       process.env.CUSTOMER_PORTAL_FINANCE_MODE="central";
       await assert.rejects(settle(mp.body.payment.id),{statusCode:409});
       assert.equal((await fixture.query("select status from public.payments where id=$1",[mp.body.payment.id])).rows[0].status,"pending");
       assert.equal((await fixture.query("select amount_paid from public.sales_documents where id=104")).rows[0].amount_paid,"0.00");
+      // The first failure above proves missing schema fails closed. Install
+      // the exact draft issuance DDL plus protected synthetic refund/credit projections.
+      await fixture.query(await readFile(new URL("../../docs/cp021-customer-portal-invoice-event-DRAFT.sql",import.meta.url),"utf8"));
+      await fixture.query("alter table public.customer_portal_payment_refunds enable row level security; alter table public.customer_portal_payment_refunds force row level security; alter table public.customer_portal_credit_notes enable row level security; alter table public.customer_portal_credit_notes force row level security");
+      await assert.rejects(settle(mp.body.payment.id),{statusCode:409}); // still missing tax configuration
       await fixture.query("insert into public.tax_rules values(44,1,.1)");
+      console.log("CP022_PORTAL_MISSING_MIGRATION_FAIL_CLOSED_PASS");
       await fixture.query("alter table public.customer_payment_finance_events add constraint cp019d_inject_rollback check (amount<0)");
       await assert.rejects(settle(mp.body.payment.id),{statusCode:409});
       assert.equal((await fixture.query("select status from public.payments where id=$1",[mp.body.payment.id])).rows[0].status,"pending");
@@ -645,8 +654,7 @@ test("CP-011 billing handlers exercise reservation, settlement, replay and rollb
       assert.deepEqual(event,[{source_payment_id:mp.body.payment.id,company_id:1,sales_document_id:104,amount:"40.00",currency:"IDR",payment_method:"portal_manual",payment_provider:"portal_manual",provider_reference:"cp019d-manual-event",correlation_id:"customer_portal:payment:"+mp.body.payment.id+":payment_confirmed"}]);
       console.log("CP019D_MANUAL_FINANCE_EVENT_ATOMIC_REPLAY_ROLLBACK_PASS");
       // CP-021: actual producer, immutable issuance event and rollback before any payment.
-      await fixture.query(await readFile(new URL("../../docs/cp021-customer-portal-invoice-event-DRAFT.sql",import.meta.url),"utf8"));
-      await fixture.query("insert into public.sales_documents(id,doc_number,kind,status,invoice_status,payment_status,amount_paid,customer_id,customer_name,total_amount,grand_total,company_id,product_scope,tax_rate_id,tax_treatment,tax_amount) values(106,'CP021-ISSUE','invoice','confirmed','to_invoice','unpaid',0,42,'Fixture owner',90,100,1,'goods',44,'exclusive',10)");
+      await fixture.query("insert into public.sales_documents(id,doc_number,kind,status,invoice_status,payment_status,amount_paid,customer_id,customer_name,total_amount,grand_total,company_id,product_scope,tax_rate_id,tax_treatment,tax_amount) values(106,'CP021-ISSUE','order','confirmed','to_invoice','unpaid',0,42,'Fixture owner',90,100,1,'goods',44,'exclusive',10)");
       const issue=()=>call(handleAdminInvoices,{request:{method:"POST",body:{action:"mark_invoiced"}},user:admin,invoiceId:106});
       await fixture.query("alter table public.customer_portal_invoice_finance_events add constraint fixture_failure check(gross_amount<0)");
       await assert.rejects(issue(),{statusCode:409});
@@ -658,9 +666,10 @@ test("CP-011 billing handlers exercise reservation, settlement, replay and rollb
       assert.equal((await fixture.query("select count(*)::int n from public.payments where ref_id=106 and ref_kind='sales'")).rows[0].n,0);
       await assert.rejects(fixture.query("update public.customer_portal_invoice_finance_events set gross_amount=101"),/CP021_INVOICE_EVENT_IMMUTABLE/);
       console.log("CP021_PORTAL_ISSUE_UNPAID_IMMUTABLE_ROLLBACK_PASS");
+      console.log("CP022_PORTAL_CST_DEV_ENUM_AND_PAYMENT_TIMESTAMP_COMPATIBILITY_PASS");
       // Source-side cancellation is owned by the paired Finance Owner PR.
       // Simulate its committed document status here, not an actual refund.
-      await fixture.query("insert into public.sales_documents(id,doc_number,kind,status,invoice_status,payment_status,amount_paid,customer_id,customer_name,total_amount,grand_total,company_id) values(105,'CP020-CANCEL','invoice','cancelled','invoiced','unpaid',0,42,'Fixture owner',100,100,1)");
+      await fixture.query("insert into public.sales_documents(id,doc_number,kind,status,invoice_status,payment_status,amount_paid,customer_id,customer_name,total_amount,grand_total,company_id) values(105,'CP020-CANCEL','order','cancelled','invoiced','unpaid',0,42,'Fixture owner',100,100,1)");
       const cancelled=await call(handleCustomerInvoices,{request:{method:"GET"},user:customer,invoiceId:105});
       assert.equal(cancelled.status,200);
       assert.equal(cancelled.body.status,"cancelled");
@@ -683,7 +692,7 @@ test("CP-011 billing handlers exercise reservation, settlement, replay and rollb
       if(runtime.exitCode===null && runtime.signalCode===null) {runtime.kill("SIGKILL"); await runtimeExited;}
     }
     if (closeDatabase) await closeDatabase();
-    if (created) await fixture.query("drop table public.paylabs_configurations,public.paylabs_payment_methods,public.mkt_po_payment_proofs,public.mkt_vendor_quote_lines,public.mkt_po_shipments,public.mkt_purchase_order_lines,public.mkt_po_shipment_items,public.mkt_po_shipment_events,public.mkt_po_goods_receipts,public.mkt_po_goods_receipt_items,public.mkt_vendor_quotes,public.suppliers,public.rfq_activity_logs,public.mkt_gateway_payments,public.logistic_order_items,public.logistic_orders,public.mkt_purchase_orders,public.mkt_rfq_approvals,public.mkt_rfq_lines,public.mkt_rfqs,public.customer_verification_documents,public.portal_customer_profiles,public.portal_customer_notifications,public.activity_logs,public.payments,public.sales_documents,public.portal_company_members,public.portal_customers; drop type public.payment_status,public.sales_payment_status,public.payment_ref_kind,public.payment_provider,public.mkt_rfq_status,public.mkt_po_status");
+    if (created) await fixture.query("drop table public.paylabs_configurations,public.paylabs_payment_methods,public.mkt_po_payment_proofs,public.mkt_vendor_quote_lines,public.mkt_po_shipments,public.mkt_purchase_order_lines,public.mkt_po_shipment_items,public.mkt_po_shipment_events,public.mkt_po_goods_receipts,public.mkt_po_goods_receipt_items,public.mkt_vendor_quotes,public.suppliers,public.rfq_activity_logs,public.mkt_gateway_payments,public.logistic_order_items,public.logistic_orders,public.mkt_purchase_orders,public.mkt_rfq_approvals,public.mkt_rfq_lines,public.mkt_rfqs,public.customer_verification_documents,public.portal_customer_profiles,public.portal_customer_notifications,public.activity_logs,public.payments,public.sales_documents,public.portal_company_members,public.portal_customers; drop type public.payment_status,public.sales_payment_status,public.payment_ref_kind,public.payment_provider,public.mkt_rfq_status,public.mkt_po_status,public.sales_doc_kind,public.sales_doc_status,public.sales_invoice_status");
     await fixture.end();
   }
 });

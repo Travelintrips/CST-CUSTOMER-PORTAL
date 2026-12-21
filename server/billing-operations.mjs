@@ -410,6 +410,7 @@ export async function handleCustomerInvoices({ request, response, user, sendJson
       const invoice = await loadInvoice(invoiceId, user, { db, forUpdate: true });
       if(invoice.status==='cancelled')fail(409,"Invoice dibatalkan dan tidak dapat dibayar.");
       const requestedMethod = text(body.paymentMethod, "portal_manual");
+      await requireCentralFinanceSchema(db);
       if(process.env.CUSTOMER_PORTAL_FINANCE_MODE==="central" && (invoice.company_id!==1 || requestedMethod!=="portal_manual" || invoice.invoice_status!=="invoiced")) fail(409,"Invoice atau metode Finance tidak valid.");
       await db("select pg_advisory_xact_lock(hashtextextended($1, 0))", [key]);
       const existing = await db(
@@ -484,9 +485,21 @@ export async function handleCustomerInvoices({ request, response, user, sendJson
   }
 }
 
+// CP-022: central mode must never silently fall back to legacy balances
+// if the canonical source/credit/refund migrations are missing or unprotected.
+async function requireCentralFinanceSchema(db){
+  if(process.env.CUSTOMER_PORTAL_FINANCE_MODE!=="central")return;
+  const r=await db(`select count(*)::int as ready from pg_catalog.pg_class c
+    where c.oid in (to_regclass('public.customer_portal_invoice_finance_events'),
+      to_regclass('public.customer_portal_payment_refunds'),to_regclass('public.customer_portal_credit_notes'))
+      and c.relrowsecurity and c.relforcerowsecurity and has_table_privilege(c.oid,'SELECT')`);
+  if(r.rows[0]?.ready!==3)fail(409,"Migrasi Finance belum lengkap; tindakan diblokir.");
+}
+
 // Independent invoice issuance event: no fabricated payment, no worker.
 export async function issuedInvoiceEvent(db,invoice,replay){
   if(process.env.CUSTOMER_PORTAL_FINANCE_MODE!=="central")return;
+  await requireCentralFinanceSchema(db);
   if(!["development","test"].includes(process.env.APP_ENV)||process.env.NODE_ENV==="production"||process.env.REPLIT_DEPLOYMENT||invoice.company_id!==1)fail(409,"Jalur Finance invoice belum diverifikasi.");
   try {
     const snapshot=`select sd.id,sd.company_id,sd.customer_id,'customer_portal:invoice:'||sd.id||':issued',
@@ -495,7 +508,7 @@ export async function issuedInvoiceEvent(db,invoice,replay){
       sd.tax_rate_id,tr.tax_rate,sd.tax_treatment::text
       from public.sales_documents sd join public.tax_rules tr on tr.id=sd.tax_rate_id and tr.company_id=sd.company_id
       where sd.id=$1 and sd.company_id=1 and sd.invoice_status='invoiced'
-      and sd.status in ('confirmed','done','completed') and sd.tax_treatment='exclusive'
+      and sd.status::text in ('confirmed','done','completed') and sd.tax_treatment='exclusive'
       and (sd.product_scope='goods' or (sd.product_scope='jasa' and
         (select count(distinct l.service_scope) from public.sales_document_lines l where l.document_id=sd.id)=1))`;
     const columns="sales_document_id,company_id,customer_id,correlation_id,doc_number,invoice_number,invoice_date,due_date,net_amount,tax_amount,gross_amount,currency,product_scope,service_scope,tax_rule_id,tax_rate,tax_treatment";
@@ -584,6 +597,7 @@ export async function handleAdminInvoices({ request, response, user, sendJson, s
 // Default legacy path unchanged; central mode is source-only and fail-closed.
 export async function manualFinanceEvent(db,invoice,payment,replay){
   if(process.env.CUSTOMER_PORTAL_FINANCE_MODE!=="central")return null;
+  await requireCentralFinanceSchema(db);
   if(!["development","test"].includes(process.env.APP_ENV)||process.env.NODE_ENV==="production"||process.env.REPLIT_DEPLOYMENT||
       invoice.company_id!==1||!isPortalManualPayment(payment)||payment.payment_method!=="portal_manual"||
       !/^[A-Za-z0-9_-]{8,160}$/.test(payment.provider_merchant_trade_no))fail(409,"Jalur manual Finance belum terverifikasi.");
