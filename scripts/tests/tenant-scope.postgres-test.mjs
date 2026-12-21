@@ -52,3 +52,50 @@ test("CP-008 isolated PostgreSQL checks cross-company reads, updates, revoked me
     await client.end();
   }
 });
+
+test("CP-010 service-request membership and parent locks prevent concurrent revocation and state change", async () => {
+  assert.equal(process.env.GITHUB_ACTIONS, "true");
+  assert.equal(process.env.CP006_ISOLATED_DB, "1");
+  const config = { host:"127.0.0.1", port:55432, database:"cp006_fixture", user:"cp006_fixture",
+    password:"cp006-fixture-password", ssl:false, connectionTimeoutMillis:5000 };
+  const clients = [new pg.Client(config), new pg.Client(config)];
+  const [a,b] = clients;
+  let created = false;
+  try {
+    await Promise.all(clients.map(c=>c.connect()));
+    for (const client of clients) {
+      assert.deepEqual((await client.query("select current_database() as name, current_user as owner")).rows[0],
+        { name:"cp006_fixture", owner:"cp006_fixture" });
+    }
+    for (const name of ["public.portal_company_members","public.cp010_service_fixture"]) {
+      assert.equal((await a.query("select to_regclass($1) as existing",[name])).rows[0].existing,null);
+    }
+    await a.query("begin");
+    await a.query("create table public.portal_company_members (portal_customer_id int, company_id int, is_active boolean)");
+    await a.query("create table public.cp010_service_fixture (id int primary key, portal_customer_id int, customer_id int, company_id int, customer_email text, status text)");
+    await a.query("insert into public.portal_company_members values (42,7,true),(43,8,true)");
+    await a.query("insert into public.cp010_service_fixture values (1,42,42,7,'fixture@example.invalid','draft'),(2,42,42,8,'fixture@example.invalid','draft')");
+    await a.query("commit");
+    created = true;
+    const scope = tenantScopeSql({legacyOwner:"customer_id",emails:["customer_email"],customerParam:2,companyParam:3,emailParam:4});
+    const owned = id => a.query("select id,status from public.cp010_service_fixture where id=$1 and "+scope+" limit 1 for update",[id,42,[7],"fixture@example.invalid"]);
+    await a.query("begin isolation level read committed");
+    const locked = await a.query("select company_id from public.portal_company_members where portal_customer_id=$1 and is_active=true order by company_id for share",[42]);
+    assert.deepEqual(locked.rows,[{company_id:7}]);
+    assert.equal((await owned(1)).rowCount,1);
+    assert.equal((await owned(2)).rowCount,0);
+    await b.query("set lock_timeout='200ms'");
+    await assert.rejects(b.query("update public.portal_company_members set is_active=false where portal_customer_id=42 and company_id=7"),{code:"55P03"});
+    await assert.rejects(b.query("update public.cp010_service_fixture set status='submitted' where id=1"),{code:"55P03"});
+    await a.query("commit");
+    await b.query("update public.portal_company_members set is_active=false where portal_customer_id=42 and company_id=7");
+    await b.query("update public.cp010_service_fixture set status='submitted' where id=1");
+    assert.equal((await owned(1)).rowCount,0,"revoked membership must deny access even with stale company list");
+  } finally {
+    if (created) {
+      await a.query("rollback").catch(()=>{});
+      await a.query("drop table public.cp010_service_fixture, public.portal_company_members").catch(()=>{});
+    }
+    await Promise.allSettled(clients.map(c=>c.end()));
+  }
+});
