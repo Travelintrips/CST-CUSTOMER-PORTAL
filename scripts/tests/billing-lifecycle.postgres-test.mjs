@@ -411,7 +411,24 @@ test("CP-011 billing handlers exercise reservation, settlement, replay and rollb
     assert.equal((await fixture.query("select count(*)::int n from public.mkt_po_goods_receipts")).rows[0].n,3);
     assert.equal((await fixture.query("select sum(accepted_qty)::int n from public.mkt_po_goods_receipt_items")).rows[0].n,10);
     assert.equal((await fixture.query("select count(*)::int n from public.activity_logs where mkt_purchase_order_id=901 and action='po_completed'")).rows[0].n,1);
-    console.log("CP-017 quote rejection, rollback, receipt replay, POD and NET 7 completion PASS");
+    // Two independent shipments received concurrently must serialize on their shared PO.
+    await fixture.query(`
+      insert into public.mkt_purchase_orders(id,rfq_id,grand_total,po_number,status,payment_term_code) values(902,713,100,'PO-RACE','in_transit','net_7');
+      insert into public.mkt_purchase_order_lines values(1002,902,'Race goods',10);
+      insert into public.mkt_po_shipments(id,po_id,shipment_status) values(1103,902,'arrived'),(1104,902,'arrived');
+      insert into public.mkt_po_shipment_items values(1203,1103,1002,1,6),(1204,1104,1002,1,4);
+      insert into public.mkt_po_shipment_events(shipment_id,event_type) values(1103,'pod_submitted'),(1104,'pod_submitted');
+    `);
+    const siblingRace=await Promise.all([receive(1103,1203,"cp017-sibling-a",6,"full"),receive(1104,1204,"cp017-sibling-b",4,"full")]);
+    for(const response of siblingRace) {
+      assert.equal(response.status,200,JSON.stringify(response.body));
+      assert.equal(response.body.data.alreadyProcessed,false);
+    }
+    const racePo=(await fixture.query("select status,payment_due_at from public.mkt_purchase_orders where id=902")).rows[0];
+    assert.equal(racePo.status,"completed");
+    assert.ok(Math.abs(new Date(racePo.payment_due_at).getTime()-Date.now()-7*86400000)<60000);
+    assert.equal((await fixture.query("select count(*)::int n from public.activity_logs where mkt_purchase_order_id=902 and action='po_completed'")).rows[0].n,1);
+    console.log("CP-017 quote rejection, rollback, receipt replay, sibling concurrency, POD and NET 7 completion PASS");
     console.log("CP-014 password login, rate limit, cookie exchange and verification object boundary PASS");
     console.log("CP-013 HTTP acceptance: CORS, JWT, tenant scope, payment and admin authorization PASS");
   } finally {
