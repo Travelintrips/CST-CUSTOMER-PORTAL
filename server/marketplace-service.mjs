@@ -904,6 +904,7 @@ async function handlePortalAction(request, response, user, pathname, body) {
         [user.id,rfq.company_id,approvalRow.approver_level,approvalRow.approver_member_id],
       )).rows[0];
       if (!member) fail(403, "Anda tidak memiliki hak approval perusahaan.");
+      if (body.expectedApprovalId != null && integer(body.expectedApprovalId, "Approval") !== Number(approvalRow.id)) fail(409, "Approval yang ditampilkan sudah berubah. Muat ulang daftar approval.");
       const status = approval[2] === "approve" ? "approved" : "rejected";
       const decided = await db("update public.mkt_rfq_approvals set status=$1, responded_at=now(), response_notes=$2, responder_member_id=$3, approver_member_id=$3 where id=$4 and status='pending'", [status, text(body.notes), member.id, approvalRow.id]);
       if (decided.rowCount !== 1) fail(409, "Approval sudah diproses.");

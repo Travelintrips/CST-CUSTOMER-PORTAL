@@ -62,7 +62,7 @@ export default function MktPendingApprovalsPage() {
   const [rejectNotes, setRejectNotes] = useState("");
   const [approveTarget, setApproveTarget] = useState<MktRfq | null>(null);
 
-  const { data, isLoading, isError } = useQuery<{ ok: boolean; data: MktRfq[]; count: number }>({
+  const { data, isLoading, isError, isFetching, refetch } = useQuery<{ ok: boolean; data: MktRfq[]; count: number }>({
     queryKey: ["mkt-pending-approvals"],
     queryFn: async () => {
       const res = await fetch("/api/mkt/portal/rfqs/pending-approvals", {
@@ -77,10 +77,12 @@ export default function MktPendingApprovalsPage() {
   });
 
   const approveMutation = useMutation({
-    mutationFn: async (rfqId: number) => {
+    mutationFn: async ({ rfqId, expectedApprovalId }: { rfqId: number; expectedApprovalId: number }) => {
       const res = await fetch(`/api/mkt/portal/rfqs/${rfqId}/approve`, {
         method: "POST",
         credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ expectedApprovalId }),
       });
       if (!res.ok) {
         const d = await res.json() as { error?: string };
@@ -93,16 +95,16 @@ export default function MktPendingApprovalsPage() {
       setApproveTarget(null);
       void qc.invalidateQueries({ queryKey: ["mkt-pending-approvals"] });
     },
-    onError: (e: Error) => toast({ title: e.message, variant: "destructive" }),
+    onError: (e: Error) => { toast({ title: e.message, variant: "destructive" }); void qc.invalidateQueries({ queryKey: ["mkt-pending-approvals"] }); },
   });
 
   const rejectMutation = useMutation({
-    mutationFn: async ({ rfqId, notes }: { rfqId: number; notes: string }) => {
+    mutationFn: async ({ rfqId, notes, expectedApprovalId }: { rfqId: number; notes: string; expectedApprovalId: number }) => {
       const res = await fetch(`/api/mkt/portal/rfqs/${rfqId}/reject`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         credentials: "include",
-        body: JSON.stringify({ notes }),
+        body: JSON.stringify({ notes, expectedApprovalId }),
       });
       if (!res.ok) {
         const d = await res.json() as { error?: string };
@@ -116,10 +118,16 @@ export default function MktPendingApprovalsPage() {
       setRejectNotes("");
       void qc.invalidateQueries({ queryKey: ["mkt-pending-approvals"] });
     },
-    onError: (e: Error) => toast({ title: e.message, variant: "destructive" }),
+    onError: (e: Error) => { toast({ title: e.message, variant: "destructive" }); void qc.invalidateQueries({ queryKey: ["mkt-pending-approvals"] }); },
   });
 
-  const rfqs = data?.data ?? [];
+  const rfqs = isError || !authed ? [] : (data?.data ?? []);
+  const busy = isFetching || approveMutation.isPending || rejectMutation.isPending;
+  const currentApproval = (target: MktRfq | null) => {
+    if (busy || !target?.pendingApproval || target.pendingApproval.status !== "pending") return null;
+    const match = rfqs.find(row => row.rfqId === target.rfqId && row.pendingApproval?.id === target.pendingApproval?.id && row.pendingApproval?.status === "pending" && row.approvalStatus === "pending" && row.rfqStatus === "draft");
+    return match?.pendingApproval?.id ?? null;
+  };
 
   return (
     <div className="min-h-screen bg-gray-50">
@@ -142,8 +150,9 @@ export default function MktPendingApprovalsPage() {
 
         {isError && (
           <Card className="border-red-200 bg-red-50">
-            <CardContent className="p-6 text-center text-red-600">
+            <CardContent role="alert" className="p-6 text-center text-red-600">
               {t("pendingApprovals.errorLoad")}
+              <Button variant="outline" className="ml-2" onClick={() => void refetch()}>Coba lagi</Button>
             </CardContent>
           </Card>
         )}
@@ -223,7 +232,7 @@ export default function MktPendingApprovalsPage() {
                     size="sm"
                     className="bg-green-600 hover:bg-green-700 text-white flex-1"
                     onClick={() => setApproveTarget(rfq)}
-                    disabled={approveMutation.isPending}
+                    disabled={currentApproval(rfq) == null}
                   >
                     <CheckCircle2 className="w-4 h-4 mr-1" />
                     {t("pendingApprovals.approveBtn")}
@@ -232,6 +241,7 @@ export default function MktPendingApprovalsPage() {
                     size="sm"
                     variant="outline"
                     className="border-red-300 text-red-600 hover:bg-red-50 flex-1"
+                    disabled={currentApproval(rfq) == null}
                     onClick={() => { setRejectTarget(rfq); setRejectNotes(""); }}
                   >
                     <XCircle className="w-4 h-4 mr-1" />
@@ -263,8 +273,8 @@ export default function MktPendingApprovalsPage() {
             </Button>
             <Button
               className="bg-green-600 hover:bg-green-700"
-              disabled={approveMutation.isPending}
-              onClick={() => approveTarget && approveMutation.mutate(approveTarget.rfqId)}
+              disabled={currentApproval(approveTarget) == null}
+              onClick={() => { const expectedApprovalId = currentApproval(approveTarget); if (approveTarget && expectedApprovalId != null) approveMutation.mutate({ rfqId: approveTarget.rfqId, expectedApprovalId }); }}
             >
               {approveMutation.isPending
                 ? t("pendingApprovals.approvingBtn")
@@ -307,8 +317,8 @@ export default function MktPendingApprovalsPage() {
             </Button>
             <Button
               className="bg-red-600 hover:bg-red-700"
-              disabled={rejectMutation.isPending || !rejectNotes.trim()}
-              onClick={() => rejectTarget && rejectMutation.mutate({ rfqId: rejectTarget.rfqId, notes: rejectNotes })}
+              disabled={currentApproval(rejectTarget) == null || !rejectNotes.trim()}
+              onClick={() => { const expectedApprovalId = currentApproval(rejectTarget); if (rejectTarget && expectedApprovalId != null && rejectNotes.trim()) rejectMutation.mutate({ rfqId: rejectTarget.rfqId, notes: rejectNotes, expectedApprovalId }); }}
             >
               {rejectMutation.isPending
                 ? t("pendingApprovals.rejectingBtn")

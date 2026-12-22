@@ -339,6 +339,11 @@ test("CP-011 billing handlers exercise reservation, settlement, replay and rollb
     await fixture.query("update public.mkt_rfq_approvals set approver_level=1, approver_member_id=(select id from public.portal_company_members where portal_customer_id=45) where rfq_id=701");
     assert.equal((await approvalAction(701,"approve",financeToken)).status,403);
     assert.deepEqual((await http(rfqs+"/pending-approvals",{jwt:financeToken})).body.data,[]);
+    const pendingId=(await fixture.query("select id from public.mkt_rfq_approvals where rfq_id=701 and status='pending'")).rows[0].id;
+    const stale=await http(rfqs+"/701/approve",{method:"POST",jwt:companyAdminToken,body:{expectedApprovalId:pendingId+1000}});
+    assert.equal(stale.status,409);
+    assert.equal((await fixture.query("select status from public.mkt_rfq_approvals where id=$1",[pendingId])).rows[0].status,"pending");
+    console.log("CP049_STALE_APPROVAL_ID_FAIL_CLOSED_PASS");
     const decisions=await Promise.all([approvalAction(701,"approve",companyAdminToken),approvalAction(701,"reject",companyAdminToken)]);
     assert.deepEqual(decisions.map(x=>x.status).sort(),[200,409]);
     const result=(await fixture.query("select status,approval_status from public.mkt_rfqs where id=701")).rows[0];
