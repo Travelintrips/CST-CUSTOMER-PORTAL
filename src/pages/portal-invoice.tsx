@@ -81,6 +81,8 @@ export default function PortalInvoice() {
   const [paymentSubmitting, setPaymentSubmitting] = useState(false);
   const [paymentMessage, setPaymentMessage] = useState("");
   const paymentInFlight=useRef(false);
+  const detailRequest=useRef(0);
+  const attemptedDeepLink=useRef(0);
   const pendingKeys=useRef(new Map<number,string>());
 
   useEffect(() => {
@@ -99,9 +101,10 @@ export default function PortalInvoice() {
   });
 
   useEffect(() => {
-    if (!authed || !Number.isInteger(requestedInvoiceId) || requestedInvoiceId <= 0) return;
-    if (selected?.id === requestedInvoiceId || detailLoading === requestedInvoiceId) return;
+    if (!authed || !Number.isInteger(requestedInvoiceId) || requestedInvoiceId <= 0) { attemptedDeepLink.current=0; return; }
+    if (paymentInFlight.current || attemptedDeepLink.current===requestedInvoiceId || selected?.id === requestedInvoiceId || detailLoading === requestedInvoiceId) return;
     if (!invoices.some((invoice) => invoice.id === requestedInvoiceId)) return;
+    attemptedDeepLink.current=requestedInvoiceId;
     void openDetail(requestedInvoiceId);
   }, [authed, requestedInvoiceId, invoices, selected?.id, detailLoading]);
 
@@ -113,23 +116,28 @@ export default function PortalInvoice() {
 
   const dateLocale = locale.startsWith("ar") ? "ar-SA" : locale.startsWith("zh") ? "zh-CN" : locale.startsWith("fr") ? "fr-FR" : "id-ID";
 
-  async function openDetail(id: number) {
+  async function openDetail(id: number, refresh=false) {
+    if(paymentInFlight.current&&!refresh)return;
+    const generation=++detailRequest.current;
+    setSelected(null);
     setDetailLoading(id);
     setDetailError("");
+    if(!refresh)setPaymentMessage("");
     try {
       const response = await fetch(`/api/portal/me/invoices/${id}`, { credentials: "include", cache: "no-store" });
       const body = await response.json();
       if (!response.ok) throw new Error(body.message ?? body.error ?? "Gagal memuat detail invoice");
-      setSelected(body as InvoiceDetail);
+      if(!body||body.id!==id)throw Error("Identitas invoice tidak sesuai.");
+      if(generation===detailRequest.current)setSelected(body as InvoiceDetail);
     } catch (cause) {
-      setDetailError(cause instanceof Error ? cause.message : "Gagal memuat detail invoice");
+      if(generation===detailRequest.current)setDetailError(cause instanceof Error ? cause.message : "Gagal memuat detail invoice");
     } finally {
-      setDetailLoading(null);
+      if(generation===detailRequest.current)setDetailLoading(null);
     }
   }
 
   async function submitPayment() {
-    if (!selected || selected.status==="cancelled" || selected.reconciliationRequired || (selected.outstanding ?? 0) <= 0 || paymentSubmitting || paymentInFlight.current) return;
+    if (!selected || selected.status==="cancelled" || selected.status==="paid" || selected.invoiceStatus!=="invoiced" || selected.reconciliationRequired || !Number.isFinite(selected.outstanding) || (selected.outstanding ?? 0) <= 0 || detailLoading!==null || paymentSubmitting || paymentInFlight.current) return;
     paymentInFlight.current=true;
     setPaymentSubmitting(true);
     setPaymentMessage("");
@@ -151,7 +159,7 @@ export default function PortalInvoice() {
       pendingKeys.current.delete(selected.id);
       setPaymentMessage("Payment berhasil dibuat dan menunggu konfirmasi admin.");
       await refetch();
-      await openDetail(selected.id);
+      await openDetail(selected.id,true);
     } catch (cause) {
       setPaymentMessage(cause instanceof Error ? cause.message : "Gagal membuat payment");
     } finally {
@@ -239,7 +247,7 @@ export default function PortalInvoice() {
                       size="sm"
                       variant="outline"
                       onClick={() => void openDetail(inv.id)}
-                      disabled={detailLoading === inv.id}
+                      disabled={detailLoading === inv.id || paymentSubmitting}
                       className="text-[12px] h-8 px-3 gap-1.5 shrink-0"
                     >
                       {detailLoading === inv.id ? "Memuat…" : "Lihat detail"}
@@ -279,7 +287,8 @@ export default function PortalInvoice() {
               </div>
               <button
                 type="button"
-                onClick={() => { setSelected(null); setPaymentMessage(""); setLocation("/portal-invoice"); }}
+                disabled={paymentSubmitting}
+                onClick={() => { if(paymentInFlight.current)return; ++detailRequest.current; setDetailLoading(null); setSelected(null); setPaymentMessage(""); setLocation("/portal-invoice"); }}
                 className="text-sm text-slate-500 hover:text-slate-800"
               >
                 Tutup
@@ -340,7 +349,7 @@ export default function PortalInvoice() {
                 </div>
               )}
 
-              {selected.status !== "paid" && selected.status !== "cancelled" && !selected.reconciliationRequired && (selected.outstanding ?? 0) > 0 && selected.invoiceStatus === "invoiced" && (
+              {selected.status !== "paid" && selected.status !== "cancelled" && !selected.reconciliationRequired && Number.isFinite(selected.outstanding) && (selected.outstanding ?? 0) > 0 && selected.invoiceStatus === "invoiced" && (
                 <Button
                   onClick={() => void submitPayment()}
                   disabled={paymentSubmitting}

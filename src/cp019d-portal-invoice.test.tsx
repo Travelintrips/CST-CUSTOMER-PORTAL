@@ -1,6 +1,6 @@
 import React from "react";
 import {afterEach,describe,expect,it,vi} from "vitest";
-import {render,screen,fireEvent,waitFor,cleanup} from "@testing-library/react";
+import {render,screen,fireEvent,waitFor,cleanup,within,act} from "@testing-library/react";
 import {QueryClient,QueryClientProvider} from "@tanstack/react-query";
 import PortalInvoice from "./pages/portal-invoice";
 
@@ -39,6 +39,31 @@ describe("CP019D Customer Portal invoice acceptance (synthetic DOM)",()=>{
     expect(await screen.findByText(/Payment berhasil dibuat/)).toBeTruthy();
     await waitFor(()=>expect(keys.length).toBe(2));
     expect(keys[0]).toBe(keys[1]);
+  });
+  it("CP043 discards stale detail, rejects wrong invoice identity, blocks payment on reconciliation HOLD",async()=>{
+    const other={...invoice,id:104,invoiceNumber:"INV-CP043-OTHER",reconciliationRequired:true};
+    let resolveOld!:(v:Response)=>void;
+    const old=new Promise<Response>(r=>{resolveOld=r;});
+    let wrong=false;
+    const fetcher=vi.fn(async(url:string,opts?:RequestInit)=>{
+      if(opts?.method==="POST")throw Error("Unexpected payment");
+      if(url.endsWith("/103"))return old;
+      if(url.endsWith("/104"))return response(wrong?detail:{...other,payments:[]});
+      return response([invoice,other]);
+    });
+    vi.stubGlobal("fetch",fetcher);mount();
+    const buttons=await screen.findAllByRole("button",{name:"Lihat detail"});
+    fireEvent.click(buttons[0]);fireEvent.click(buttons[1]);
+    expect(await screen.findByText("Perlu rekonsiliasi Finance; pembayaran dikunci.")).toBeTruthy();
+    expect(screen.queryByRole("button",{name:"Ajukan pembayaran"})).toBeNull();
+    await act(async()=>resolveOld(response(detail)));
+    expect(within(screen.getByRole("heading",{name:"INV-CP043-OTHER"}).closest("section")!).queryByText(/fixture-manual-ref/)).toBeNull();
+    expect(screen.queryByRole("heading",{name:"INV-CP019D"})).toBeNull();
+    fireEvent.click(screen.getByRole("button",{name:"Tutup"}));
+    wrong=true;fireEvent.click(screen.getAllByRole("button",{name:"Lihat detail"})[1]);
+    expect(await screen.findByText("Identitas invoice tidak sesuai.")).toBeTruthy();
+    expect(screen.queryByRole("button",{name:"Ajukan pembayaran"})).toBeNull();
+    expect(fetcher.mock.calls.filter(([,o])=>o?.method==="POST")).toHaveLength(0);
   });
   it("does not offer a payment on a fully credited/settled invoice",async()=>{
     const settled={...invoice,creditNoteAmount:50,netInvoiceAmount:50,amountPaid:50,outstanding:0,status:"paid",paymentStatus:"paid"};
