@@ -375,6 +375,8 @@ async function quoteDetail(db, quoteId) {
     quotationNumber: quote.quotation_number,
     quotationDate: quote.quotation_date,
     paymentTerms: quote.payment_terms,
+    paymentTermCode: quote.payment_term_code ?? normalizePaymentTerm(quote.payment_terms),
+    paymentDpPercent: normalizeDpPercent(quote.payment_dp_percent) ?? dpPercentFromTerm(quote.payment_terms),
     incoterm: quote.incoterm,
     deliveryLocation: quote.delivery_location,
     notes: quote.notes,
@@ -638,6 +640,10 @@ async function portalQuotation(request, response, user, rfqId) {
   if (!quoteId) fail(404, "Quotation RFQ belum tersedia.");
   const details = await quoteDetail(query, quoteId);
   if (!details || details.rfqId !== Number(rfq.id)) fail(404, "Quotation RFQ tidak ditemukan.");
+  const validTerm = Object.hasOwn(PAYMENT_TERM_LABELS, details.paymentTermCode) &&
+    (details.paymentTermCode !== "dp_after_receipt" || details.paymentDpPercent != null);
+  // Show exactly the payment term that createPo will snapshot; invalid terms are not reviewable.
+  details.paymentTerms = validTerm ? paymentTermLabel(details.paymentTermCode, details.paymentDpPercent) : null;
   if (details.isInternalVendor) {
     response._sendJson(200, { ok: true, data: details });
     return;
@@ -722,9 +728,12 @@ async function submitRfq(user, rfqId, action) {
   });
 }
 
-async function customerDecision(user, rfqId, approved, reason = null, idempotencyKey = null) {
+async function customerDecision(user, rfqId, approved, reason = null, idempotencyKey = null, expectedQuoteId = null) {
   return withTransaction(async (db) => {
     const rfq = await loadOwnedRfq(rfqId, user, { client: db, forUpdate: true });
+    if (expectedQuoteId != null && Number(rfq.winning_quote_id ?? rfq.proposed_quote_id) !== expectedQuoteId) {
+      fail(409, "Quotation sudah berubah. Muat ulang sebelum memberikan keputusan.");
+    }
     if (approved && rfq.status === "awarded" && rfq.winning_quote_id) {
       const existing = (await db(
         `select id, po_number, vendor_id,quote_id,company_id
@@ -844,6 +853,7 @@ async function handlePortalAction(request, response, user, pathname, body) {
       decision[2] === "approve",
       text(body.reason),
       text(request.headers["idempotency-key"]),
+      body.expectedQuoteId == null ? null : integer(body.expectedQuoteId, "Quotation"),
     );
     response._sendJson(200, { ok: true, data: { ...data, poId: data.poId, poNumber: data.poNumber, vendorName: data.vendorName } });
     return true;

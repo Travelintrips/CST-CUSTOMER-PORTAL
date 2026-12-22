@@ -471,7 +471,12 @@ test("CP-011 billing handlers exercise reservation, settlement, replay and rollb
         (825,25,3,40,120,null,null,'IDR',2),(826,26,3,40,120,null,null,'IDR',2);
       alter table public.activity_logs add constraint cp018_rollback check(coalesce(deduplication_key,'') <> 'rfq:726:customer-approve');
     `);
-    const approve=(id,jwt=aToken)=>http(rfqs+"/"+id+"/customer-approve",{method:"POST",jwt,body:{}});
+    const approve=(id,jwt=aToken,expectedQuoteId)=>http(rfqs+"/"+id+"/customer-approve",{method:"POST",jwt,body:expectedQuoteId==null?{}:{expectedQuoteId}});
+    // CP048: the UI's displayed proposal must still be the current proposal at the locked decision.
+    assert.equal((await approve(721,aToken,828)).status,409);
+    assert.equal((await http(rfqs+"/721/customer-reject",{method:"POST",jwt:aToken,body:{expectedQuoteId:828,reason:"stale fixture"}})).status,409);
+    assert.equal((await fixture.query("select count(*)::int n from public.mkt_purchase_orders where rfq_id=721")).rows[0].n,0);
+    assert.equal((await fixture.query("select status from public.mkt_rfqs where id=721")).rows[0].status,"customer_review");
     assert.equal((await approve(727)).status,404);
     for(const id of [722,723,724,725]) {
       const denied=await approve(id);
@@ -482,11 +487,13 @@ test("CP-011 billing handlers exercise reservation, settlement, replay and rollb
     assert.equal((await fixture.query("select count(*)::int n from public.mkt_rfqs where id between 721 and 727 and status='customer_review'")).rows[0].n,7);
     const edit=()=>http("/api/mkt/admin/rfqs/721/quotes/821/deal-price",{method:"PUT",jwt:adminToken,body:{lines:[{rfqLineId:21,dealUnitPrice:1}]}});
     assert.equal((await edit()).status,409);
-    const race=await Promise.all([approve(721),approve(721)]);
+    const race=await Promise.all([approve(721,aToken,821),approve(721,aToken,821)]);
     for(const response of race) assert.equal(response.status,200,JSON.stringify(response.body));
     assert.equal(race[0].body.data.poId,race[1].body.data.poId);
     assert.deepEqual(race.map(r=>Boolean(r.body.data.alreadyProcessed)).sort(),[false,true]);
     const poId=race[0].body.data.poId;
+    assert.equal((await approve(721,aToken,828)).status,409);
+    console.log("CP048_STALE_DISPLAYED_QUOTE_DECISION_REJECTED_WITHOUT_PO_PASS");
     const snapshot=(await fixture.query("select rfq_id,quote_id,company_id,status,grand_total,payment_term_code,payment_dp_percent,payment_status,currency_snapshot from public.mkt_purchase_orders where id=$1",[poId])).rows[0];
     assert.deepEqual(snapshot,{rfq_id:721,quote_id:821,company_id:7,status:"issued",grand_total:"120",payment_term_code:"dp_after_receipt",payment_dp_percent:"25",payment_status:"unpaid",currency_snapshot:"IDR"});
     assert.deepEqual((await fixture.query("select item_name,qty,unit,unit_price,subtotal from public.mkt_purchase_order_lines where po_id=$1",[poId])).rows,[{item_name:"Approved fixture",qty:"3",unit:"pcs",unit_price:"40",subtotal:"120"}]);

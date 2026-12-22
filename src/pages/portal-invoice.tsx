@@ -89,30 +89,42 @@ export default function PortalInvoice() {
     if (!authed) setLocation("/login");
   }, [authed, setLocation]);
 
-  const { data: invoices = [], isLoading, refetch } = useQuery<InvoiceItem[]>({
+  const { data: invoices = [], isLoading, isError, refetch } = useQuery<InvoiceItem[]>({
     queryKey: ["portal-invoices"],
     queryFn: async () => {
       const r = await fetch("/api/portal/me/invoices", { credentials: "include" });
-      if (!r.ok) return [];
-      return r.json() as Promise<InvoiceItem[]>;
+      if (!r.ok) throw new Error("Daftar invoice gagal dimuat.");
+      const body: unknown = await r.json();
+      if (!Array.isArray(body)) throw new Error("Respons daftar invoice tidak valid.");
+      return body as InvoiceItem[];
     },
     enabled: authed,
     staleTime: 60_000,
   });
 
   useEffect(() => {
-    if (!authed || !Number.isInteger(requestedInvoiceId) || requestedInvoiceId <= 0) { attemptedDeepLink.current=0; return; }
+    if (!isError) return;
+    // A failed list refresh must not resurrect a previously selected detail.
+    ++detailRequest.current;
+    setSelected(null);
+    setDetailLoading(null);
+    attemptedDeepLink.current = 0;
+  }, [isError]);
+
+  useEffect(() => {
+    if (isError || !authed || !Number.isInteger(requestedInvoiceId) || requestedInvoiceId <= 0) { attemptedDeepLink.current=0; return; }
     if (paymentInFlight.current || attemptedDeepLink.current===requestedInvoiceId || selected?.id === requestedInvoiceId || detailLoading === requestedInvoiceId) return;
     if (!invoices.some((invoice) => invoice.id === requestedInvoiceId)) return;
     attemptedDeepLink.current=requestedInvoiceId;
     void openDetail(requestedInvoiceId);
-  }, [authed, requestedInvoiceId, invoices, selected?.id, detailLoading]);
+  }, [authed, requestedInvoiceId, invoices, selected?.id, detailLoading, isError]);
 
   if (!authed) return null;
 
-  const unpaidTotal = invoices
-    .filter(i => i.status !== "paid" && i.status !== "cancelled")
-    .reduce((s, i) => s + (i.outstanding ?? i.amount), 0);
+  const unpaidInvoices = invoices.filter(i => i.status !== "paid" && i.status !== "cancelled");
+  const totalVerified = !isError && !isLoading && unpaidInvoices.every(i =>
+    !i.reconciliationRequired && Number.isFinite(i.outstanding) && (i.outstanding ?? -1) >= 0);
+  const unpaidTotal = totalVerified ? unpaidInvoices.reduce((s, i) => s + (i.outstanding ?? 0), 0) : 0;
 
   const dateLocale = locale.startsWith("ar") ? "ar-SA" : locale.startsWith("zh") ? "zh-CN" : locale.startsWith("fr") ? "fr-FR" : "id-ID";
 
@@ -137,7 +149,7 @@ export default function PortalInvoice() {
   }
 
   async function submitPayment() {
-    if (!selected || selected.status==="cancelled" || selected.status==="paid" || selected.invoiceStatus!=="invoiced" || selected.reconciliationRequired || !Number.isFinite(selected.outstanding) || (selected.outstanding ?? 0) <= 0 || detailLoading!==null || paymentSubmitting || paymentInFlight.current) return;
+    if (isError || !selected || selected.status==="cancelled" || selected.status==="paid" || selected.invoiceStatus!=="invoiced" || selected.reconciliationRequired || !Number.isFinite(selected.outstanding) || (selected.outstanding ?? 0) <= 0 || detailLoading!==null || paymentSubmitting || paymentInFlight.current) return;
     paymentInFlight.current=true;
     setPaymentSubmitting(true);
     setPaymentMessage("");
@@ -184,7 +196,7 @@ export default function PortalInvoice() {
             <h1 className="text-3xl font-bold text-slate-900">{t("portalInvoice.title")}</h1>
             <p className="text-slate-500 mt-1">{t("portalInvoice.subtitle")}</p>
           </div>
-          {unpaidTotal > 0 && (
+          {totalVerified && unpaidTotal > 0 && (
             <div className="flex items-center gap-2 px-4 py-2.5 bg-orange-50 border border-orange-200 rounded-xl">
               <AlertCircle className="h-4 w-4 text-orange-600 shrink-0" />
               <div>
@@ -195,6 +207,9 @@ export default function PortalInvoice() {
           )}
         </div>
 
+        {!isLoading && !isError && !totalVerified && (
+          <p role="status" className="mb-4 text-sm text-orange-800">Total saldo belum dapat diverifikasi; sebagian invoice memerlukan rekonsiliasi.</p>
+        )}
         <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
           <div className="px-6 py-4 border-b border-slate-100 flex items-center gap-3">
             <Receipt className="h-5 w-5 text-sky-600" />
@@ -204,6 +219,11 @@ export default function PortalInvoice() {
           {isLoading ? (
             <div className="space-y-3 p-6">
               {[1,2,3].map(i => <div key={i} className="h-16 bg-slate-100 rounded-xl animate-pulse" />)}
+            </div>
+          ) : isError ? (
+            <div role="alert" className="p-6 text-sm text-red-700">
+              <p>Daftar invoice belum dapat diverifikasi. Saldo dan pembayaran tidak tersedia.</p>
+              <Button size="sm" variant="outline" className="mt-2" onClick={() => void refetch()}>Coba lagi</Button>
             </div>
           ) : invoices.length > 0 ? (
             <div className="divide-y divide-slate-100">
@@ -278,7 +298,7 @@ export default function PortalInvoice() {
           </div>
         )}
 
-        {selected && (
+        {selected && !isError && (
           <section className="mt-6 bg-white rounded-2xl border border-slate-200 overflow-hidden">
             <div className="px-6 py-4 border-b border-slate-100 flex items-center justify-between gap-3">
               <div>
