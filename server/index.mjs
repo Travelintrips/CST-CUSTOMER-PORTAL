@@ -1,3 +1,4 @@
+import { matchLegacyPublicLink, handleLegacyPublicLink } from "./legacy-public-links.mjs";
 import { isIsolatedTestAuthEnabled } from "./portal-security-contract.mjs";
 import { tenantScopeSql } from "./tenant-scope.mjs";
 import { createDistributedRateLimiter, trustedRateLimitPeer } from "./distributed-rate-limit.mjs";
@@ -3752,6 +3753,22 @@ async function route(request, response) {
       "Access-Control-Allow-Methods": "GET,POST,PUT,PATCH,DELETE,OPTIONS",
       ...corsHeaders(request),
     });
+    return;
+  }
+
+  const legacyLink = matchLegacyPublicLink(pathname);
+  if (legacyLink) {
+    const admitted = await consumePortalRateLimit(`legacy-${legacyLink.family}:ip:${trustedRateLimitPeer(request)}`, 60, 15 * 60 * 1000);
+    if (!admitted) {
+      sendJson(response, 429, { error: "Terlalu banyak percobaan. Silakan coba lagi nanti." });
+      return;
+    }
+    const outcome = await handleLegacyPublicLink({
+      pool, ...legacyLink, method: request.method,
+      body: request.method === "POST" ? await readJson(request) : undefined,
+      configuredOrigin: process.env.CUSTOMER_PORTAL_PUBLIC_URL,
+    });
+    sendJson(response, outcome.status, outcome.value, { "Referrer-Policy": "no-referrer" });
     return;
   }
 

@@ -4,6 +4,8 @@ import { isIP } from "node:net";
 // One bounded slot space per policy; a collision can only share a limit, never
 // reset an active bucket. All instances must use the same dedicated secret.
 const POLICIES = new Map([
+  ["legacy-customer-feedback:ip", { max: 60, windowMs: 900000 }],
+  ["legacy-q:ip", { max: 60, windowMs: 900000 }],
   [
     "signup:ip",
     {

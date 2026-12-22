@@ -10,12 +10,9 @@ export default function ShortLinkRedirect() {
 
   useEffect(() => {
     if (!code) return;
-    fetch(`/api/q/${code}`)
+    fetch(`/api/q/${encodeURIComponent(code)}`, { redirect: "error" })
       .then(async (r) => {
-        if (r.redirected) {
-          window.location.replace(r.url);
-          return;
-        }
+        if (r.redirected) throw new Error("Redirect tidak diizinkan.");
         const data = await r.json().catch(() => null);
         if (r.status === 410 || data?.isExpired) {
           setStatus("expired");
@@ -26,7 +23,7 @@ export default function ShortLinkRedirect() {
           setStatus("error");
           return;
         }
-        if (data?.targetUrl) {
+        if (typeof data?.targetUrl === "string" && /^\/[A-Za-z0-9_-]+\/[A-Za-z0-9_-]+$/.test(data.targetUrl)) {
           window.location.replace(data.targetUrl);
         } else {
           setErrorMsg(t("shortLink.errorInvalidTarget", "Link tidak valid."));
@@ -48,7 +45,7 @@ export default function ShortLinkRedirect() {
             {t("shortLink.expiredTitle", "Link Sudah Kadaluarsa")}
           </h2>
           <p className="text-sm text-slate-500">
-            {t("shortLink.expiredDesc", "Link ini sudah tidak aktif. Admin akan menerima link baru secara otomatis via WhatsApp.")}
+            {t("shortLink.expiredDesc", "Link ini sudah tidak aktif. Hubungi admin untuk meminta link baru.")}
           </p>
           <p className="text-xs text-slate-400 mt-3">
             {t("shortLink.expiredHelp", "Hubungi tim kami jika membutuhkan bantuan.")}
