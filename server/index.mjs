@@ -1,3 +1,4 @@
+import { handleLegacyPurchaseMini } from "./legacy-purchase-mini.mjs";
 import { matchLegacyPublicLink, handleLegacyPublicLink } from "./legacy-public-links.mjs";
 import { isIsolatedTestAuthEnabled } from "./portal-security-contract.mjs";
 import { tenantScopeSql } from "./tenant-scope.mjs";
@@ -3763,7 +3764,8 @@ async function route(request, response) {
       sendJson(response, 429, { error: "Terlalu banyak percobaan. Silakan coba lagi nanti." });
       return;
     }
-    const outcome = await handleLegacyPublicLink({
+    const handler = legacyLink.family === "purchase-mini" ? handleLegacyPurchaseMini : handleLegacyPublicLink;
+    const outcome = await handler({
       pool, ...legacyLink, method: request.method,
       body: request.method === "POST" ? await readJson(request) : undefined,
       configuredOrigin: process.env.CUSTOMER_PORTAL_PUBLIC_URL,

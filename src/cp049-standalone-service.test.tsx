@@ -35,11 +35,11 @@ it("feedback does not show success on unacknowledged response",async()=>{
 });
 it("receipt submits actual accepted quantity",async()=>{
  const {f}=setup(Receipt,async(_,o)=>o?.method==="POST"?response({success:true}):response(form("goods_receipt")));
- const send=await screen.findByRole("button",{name:"Konfirmasi Penerimaan"});fireEvent.change(screen.getByRole("spinbutton"),{target:{value:"2"}});fireEvent.click(send);await screen.findByText("Penerimaan Dikonfirmasi!");
+ const send=await screen.findByRole("button",{name:"Kirim Data Penerimaan"});fireEvent.change(screen.getByRole("spinbutton"),{target:{value:"2"}});fireEvent.click(send);await screen.findByText("Data Penerimaan Terkirim!");
  expect(JSON.parse(posts(f)[0][1].body).receiptLines).toEqual([{name:"Fixture item",unit:"pcs",qtyOrdered:3,qtyReceived:2,qtyRejected:0,unitCost:20}]);
 });
 it("receipt rejects quantity above order even on direct form submit",async()=>{
- const {f}=setup(Receipt,async()=>response(form("goods_receipt")));const send=await screen.findByRole("button",{name:"Konfirmasi Penerimaan"});fireEvent.change(screen.getByRole("spinbutton"),{target:{value:"4"}});fireEvent.submit(send.closest("form")!);await screen.findByText("Jumlah penerimaan tidak valid.");expect(posts(f)).toHaveLength(0);
+ const {f}=setup(Receipt,async()=>response(form("goods_receipt")));const send=await screen.findByRole("button",{name:"Kirim Data Penerimaan"});fireEvent.change(screen.getByRole("spinbutton"),{target:{value:"4"}});fireEvent.submit(send.closest("form")!);await screen.findByText("Jumlah penerimaan tidak valid.");expect(posts(f)).toHaveLength(0);
 });
 it("invoice refuses receipt-type token",async()=>{
  const {f}=setup(VendorInvoice,async()=>response(form("goods_receipt")));await screen.findByText("Identitas atau status formulir tidak sesuai.");expect(screen.queryByRole("button",{name:"Kirim Invoice"})).toBeNull();expect(posts(f)).toHaveLength(0);

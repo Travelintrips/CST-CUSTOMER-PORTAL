@@ -5,6 +5,7 @@ import { isIP } from "node:net";
 // reset an active bucket. All instances must use the same dedicated secret.
 const POLICIES = new Map([
   ["legacy-customer-feedback:ip", { max: 60, windowMs: 900000 }],
+  ["legacy-purchase-mini:ip", { max: 60, windowMs: 900000 }],
   ["legacy-q:ip", { max: 60, windowMs: 900000 }],
   [
     "signup:ip",

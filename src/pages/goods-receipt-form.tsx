@@ -46,9 +46,9 @@ function SuccessState({ refNumber }: { refNumber?: string | null }) {
             <path strokeLinecap="round" strokeLinejoin="round" d="M5 13l4 4L19 7" />
           </svg>
         </div>
-        <h2 className="text-xl font-semibold text-slate-800 mb-2">{t("gr.successTitle", "Penerimaan Dikonfirmasi!")}</h2>
+        <h2 className="text-xl font-semibold text-slate-800 mb-2">{t("gr.successTitle", "Data Penerimaan Terkirim!")}</h2>
         {refNumber && <p className="text-xs text-slate-400 mb-2">Ref PO: {refNumber}</p>}
-        <p className="text-sm text-slate-500">{t("gr.successDesc", "Data penerimaan barang/jasa telah dicatat oleh sistem.")}</p>
+        <p className="text-sm text-slate-500">{t("gr.successDesc", "Data penerimaan barang/jasa telah diterima untuk pemeriksaan.")}</p>
       </div>
     </div>
   );
@@ -138,8 +138,8 @@ function GoodsReceiptFormPageContent({ token }: { token?: string }) {
   if (formData?.status === "submitted") return (
     <div className="min-h-screen bg-slate-50 flex items-center justify-center p-4">
       <div className="bg-white rounded-2xl shadow-md p-8 max-w-md w-full text-center">
-        <h2 className="text-lg font-semibold text-slate-800 mb-2">{t("gr.alreadyConfirmed", "Sudah Dikonfirmasi")}</h2>
-        <p className="text-sm text-slate-500">{t("gr.alreadyConfirmedDesc", "Penerimaan barang/jasa untuk PO ini sudah dikonfirmasi.")}</p>
+        <h2 className="text-lg font-semibold text-slate-800 mb-2">{t("gr.alreadyConfirmed", "Sudah Dikirim")}</h2>
+        <p className="text-sm text-slate-500">{t("gr.alreadyConfirmedDesc", "Data penerimaan untuk PO ini sudah dikirim untuk pemeriksaan.")}</p>
       </div>
     </div>
   );
@@ -159,7 +159,7 @@ function GoodsReceiptFormPageContent({ token }: { token?: string }) {
           <div className="flex items-center gap-3 mb-1">
             <span className="text-3xl leading-none">📦</span>
             <div>
-              <h1 className="text-xl font-bold text-slate-800">{formData?.title ?? t("gr.pageTitle", "Konfirmasi Penerimaan")}</h1>
+              <h1 className="text-xl font-bold text-slate-800">{formData?.title ?? t("gr.pageTitle", "Kirim Data Penerimaan")}</h1>
               {formData?.refNumber && <p className="text-xs text-teal-600 font-medium mt-0.5">PO: {formData.refNumber}</p>}
             </div>
           </div>
@@ -173,7 +173,7 @@ function GoodsReceiptFormPageContent({ token }: { token?: string }) {
 
         {/* Status */}
         <div className="bg-teal-50 border border-teal-200 rounded-2xl px-5 py-3 text-sm text-teal-700 font-medium">
-          🚚 {t("gr.statusLabel", "Status PO: Menunggu Konfirmasi Penerimaan")}
+          🚚 {t("gr.statusLabel", "Status PO: Menunggu Kirim Data Penerimaan")}
         </div>
 
         <form onSubmit={handleSubmit} className="space-y-4">
@@ -262,7 +262,7 @@ function GoodsReceiptFormPageContent({ token }: { token?: string }) {
 
           <button type="submit" disabled={submitting}
             className="w-full h-12 bg-teal-600 hover:bg-teal-700 text-white font-semibold rounded-xl transition-colors disabled:opacity-50">
-            {submitting ? t("gr.submitting", "Menyimpan...") : t("gr.submitBtn", "Konfirmasi Penerimaan")}
+            {submitting ? t("gr.submitting", "Menyimpan...") : t("gr.submitBtn", "Kirim Data Penerimaan")}
           </button>
         </form>
       </div>
