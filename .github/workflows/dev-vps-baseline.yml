@@ -107,4 +107,25 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # Documentation/control-plane-only changes must not move the release ref.
+          # Full verification above is still mandatory; non-doc changes use the existing gate.
+          if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
+            git fetch --no-tags origin refs/heads/dev-vps-certified
+            certified_sha="$(git rev-parse FETCH_HEAD)"
+            git merge-base --is-ancestor "$certified_sha" "$GITHUB_SHA"
+            changed="$(mktemp)"
+            trap 'rm -f "$changed"' EXIT
+            git diff --name-only -z "$certified_sha" "$GITHUB_SHA" > "$changed"
+            runtime_change=0
+            while IFS= read -r -d '' path; do
+              case "$path" in
+                AGENTS.md|.github/workflows/dev-vps-baseline.yml) ;;
+                *) runtime_change=1 ;;
+              esac
+            done < "$changed"
+            if [[ "$runtime_change" == "0" ]]; then
+              echo "CI_PASS_DOCUMENTATION_ONLY_CERTIFIED_REF_UNCHANGED"
+              exit 0
+            fi
+          fi
           git push origin "HEAD:refs/heads/dev-vps-certified"
