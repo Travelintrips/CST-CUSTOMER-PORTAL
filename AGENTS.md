@@ -2,6 +2,12 @@
 
 Preserve the standalone portal auth/session and local API boundary. Before coding, read the project [memory index](.agents/memory/MEMORY.md), the applicable linked runbooks, and [local run instructions](README.md). Do not proxy to production, expose runtime secrets, change active data or weaken access/OTP. Use company-scoped synthetic or authorized QA fixtures and the existing isolated DEV CI/release workflow.
 
+## CST READ FIRST dan LOCAL FIRST — SOP kanonis
+
+READ FIRST harus mendahului LOCAL FIRST. Pada awal sesi/tugas, resume/handoff, perubahan model/agent, base/policy/scope/checkpoint/lease, sebelum coding, setelah CI gagal, dan sebelum merge/deploy/Final ACK, baca atau validasi ulang SOP kanonis aktif pada commit resmi, AGENTS.md yang berlaku pada path pekerjaan, runbook/arsitektur, Issue/PR/commit dan keputusan Owner relevan, serta checkpoint dan evidence PASS sebelumnya. Jangan hanya mengandalkan ingatan sesi. Catat bukti pembacaan pada `SOP_READ` existing; pembacaan tidak memberi otorisasi baru. Jika sumber wajib tidak tersedia atau scope/lease/referensi tidak cocok, laporkan `BLOCKED_PRE_CODING` dan lanjut hanya audit read-only yang berizin. Jangan membuat bukti palsu atau mengulang PASS yang masih sah.
+
+SOP v1.2.1 READ FIRST sedang disiapkan pada Core-AI-Foundation PR #2040 dan pilot #2039. Dokumen draft ini bukan aktivasi atau bukti enforcement. Sebelum merge/aktivasi adopsi, pastikan integrasi runtime terisolasi pilot lulus, referensi kebijakan aktif exact SHA diverifikasi, CI/review resmi dan gate project lulus, serta tidak ada konflik dengan custody B001-06. Worker/dispatcher global tetap OFF; PROD dan database aktif tidak diubah.
+
 ## CST LOCAL FIRST — SOP v1.2.0
 
 For each new or resumed DEV job, read the active [canonical CST Global Development SOP](https://github.com/Travelintrips/Core-AI-Foundation/blob/develop/CST-GLOBAL-DEVELOPMENT-SOP.md) at its approved exact commit and this repository's guidance and relevant runbooks before coding or dispatch. Record `SOP_READ` in the job checkpoint: agent identity, time, job ID, repository, SOP version/commit, project guidance path/blob or commit, base SHA, environment, authorized scope and checkpoint reference. Team Leader checks the receipt on handoff. If references or scope cannot be verified, continue only safe read-only audit; never treat the receipt as authority.
