@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Bell,
   Check,
@@ -328,8 +328,12 @@ export function ServiceOperationsTab() {
   const [quoteTerms, setQuoteTerms] = useState("");
   const [quoteNotes, setQuoteNotes] = useState("");
   const [generatedLink, setGeneratedLink] = useState("");
+  const loadGeneration = useRef(0);
+  const detailGeneration = useRef(0);
+  const [notificationError, setNotificationError] = useState("");
 
   const load = useCallback(async () => {
+    const generation = ++loadGeneration.current;
     setLoading(true);
     setError("");
     try {
@@ -344,14 +348,18 @@ export function ServiceOperationsTab() {
       });
       const payload = await response.json();
       if (!response.ok) throw new Error(payload.error ?? "Gagal memuat workload");
-      setRows(payload.data ?? []);
+      if (generation !== loadGeneration.current) return;
+      if (!Array.isArray(payload.data) || !Array.isArray(payload.summary)) throw new Error("Data workload tidak valid.");
+      setRows(payload.data);
       setSummary(payload.summary ?? []);
       setTotal(Number(payload.total ?? 0));
       setUnread(Number(payload.unreadNotifications ?? 0));
     } catch (cause) {
+      if (generation !== loadGeneration.current) return;
+      setRows([]); setSummary([]); setTotal(0);
       setError(cause instanceof Error ? cause.message : "Gagal memuat workload");
     } finally {
-      setLoading(false);
+      if (generation === loadGeneration.current) setLoading(false);
     }
   }, [search, service, status]);
 
@@ -385,6 +393,8 @@ export function ServiceOperationsTab() {
   }, [summary]);
 
   async function openDetail(row: ServiceRow) {
+    const generation = ++detailGeneration.current;
+    setSelected(null); setActionError("");
     setDetailLoading(true);
     try {
       const response = await fetch(
@@ -392,7 +402,10 @@ export function ServiceOperationsTab() {
         { headers: getAuthHeaders(), credentials: "include", cache: "no-store" },
       );
       const payload = await response.json();
-      if (response.ok) {
+      if (generation !== detailGeneration.current) return;
+      if (!response.ok) throw new Error(payload.error ?? payload.message ?? "Gagal memuat detail.");
+      if (payload.service !== row.service_key || Number(payload.id) !== Number(row.id) || !payload.record || !Array.isArray(payload.history)) throw new Error("Identitas detail transaksi tidak sesuai.");
+      {
         setSelected(payload);
         if (["logistic-order", "air-freight", "ocean-freight"].includes(payload.service)) {
           setQuotePrice(String(
@@ -408,27 +421,33 @@ export function ServiceOperationsTab() {
           setGeneratedLink("");
         }
       }
+    } catch (cause) {
+      if (generation === detailGeneration.current) setError(cause instanceof Error ? cause.message : "Gagal memuat detail.");
     } finally {
-      setDetailLoading(false);
+      if (generation === detailGeneration.current) setDetailLoading(false);
     }
   }
 
   async function markAllRead() {
-    await fetch("/api/portal/admin/service-operations/notifications/mark-all-read", {
+    setNotificationError("");
+    const response = await fetch("/api/portal/admin/service-operations/notifications/mark-all-read", {
       method: "POST",
       headers: getAuthHeaders(),
       credentials: "include",
-    });
+    }).catch(() => null);
+    if (!response?.ok) { setNotificationError("Gagal menandai notifikasi dibaca."); return; }
     setUnread(0);
     setNotifications((items) => items.map((item) => ({ ...item, read_at: new Date().toISOString() })));
   }
 
   async function markRead(id: number) {
-    await fetch(`/api/portal/admin/service-operations/notifications/${id}/read`, {
+    setNotificationError("");
+    const response = await fetch(`/api/portal/admin/service-operations/notifications/${id}/read`, {
       method: "POST",
       headers: getAuthHeaders(),
       credentials: "include",
-    });
+    }).catch(() => null);
+    if (!response?.ok) { setNotificationError("Gagal menandai notifikasi dibaca."); return; }
     setNotifications((items) => items.map((item) => item.id === id ? { ...item, read_at: new Date().toISOString() } : item));
     setUnread((count) => Math.max(0, count - 1));
   }
@@ -560,6 +579,7 @@ export function ServiceOperationsTab() {
 
       {showNotifications && (
         <div className="rounded-xl border bg-white shadow-sm">
+          {notificationError && <p role="alert" className="p-3 text-sm text-rose-700">{notificationError}</p>}
           <div className="flex items-center justify-between border-b px-4 py-3">
             <div>
               <h3 className="font-semibold text-slate-900">Inbox admin</h3>
@@ -598,7 +618,7 @@ export function ServiceOperationsTab() {
       <div className="grid grid-cols-2 md:grid-cols-4 xl:grid-cols-7 gap-3">
         <div className="rounded-xl border bg-white p-4">
           <p className="text-xs text-slate-500">Total antrean</p>
-          <p className="text-2xl font-bold text-slate-900 mt-1">{total.toLocaleString(document.documentElement.lang || "id-ID")}</p>
+          <p className="text-2xl font-bold text-slate-900 mt-1">{error ? "—" : total.toLocaleString(document.documentElement.lang || "id-ID")}</p>
         </div>
         {summary.map((item) => (
           <button
@@ -655,12 +675,14 @@ export function ServiceOperationsTab() {
         </div>
         {loading ? (
           <div className="flex items-center justify-center gap-2 p-10 text-sm text-slate-500"><Loader2 className="h-4 w-4 animate-spin" /> Memuat workload...</div>
+        ) : error && rows.length === 0 ? (
+          <p className="p-5 text-sm text-slate-600">Data antrean tidak tersedia.</p>
         ) : rows.length === 0 ? (
           <div className="p-10 text-center"><Inbox className="mx-auto h-8 w-8 text-slate-300" /><p className="mt-3 text-sm font-medium text-slate-600">Tidak ada transaksi sesuai filter.</p></div>
         ) : (
           <div className="divide-y">
             {rows.map((row) => (
-              <button type="button" key={`${row.service_key}-${row.id}`} onClick={() => void openDetail(row)} className="grid w-full md:grid-cols-[1.2fr_1.5fr_1fr_1fr_1.2fr_auto] gap-3 md:gap-4 px-4 py-4 text-left hover:bg-slate-50 items-center">
+              <button type="button" key={`${row.service_key}-${row.id}`} disabled={detailLoading || actionBusy} onClick={() => void openDetail(row)} className="grid w-full md:grid-cols-[1.2fr_1.5fr_1fr_1fr_1.2fr_auto] gap-3 md:gap-4 px-4 py-4 text-left hover:bg-slate-50 items-center">
                 <span>
                   <span className="block text-sm font-semibold text-slate-900">{row.service_label}</span>
                   <span className="block text-xs text-slate-500 mt-0.5">{row.summary || "—"}</span>

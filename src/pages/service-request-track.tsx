@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Link, useLocation } from "wouter";
+import { Link, useLocation, useSearch } from "wouter";
 import { ArrowLeft, FileText, Loader2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -19,8 +19,13 @@ type ServiceRequest = {
 };
 
 export default function ServiceRequestTrack() {
+  const search = useSearch();
+  const number = new URLSearchParams(search).get("number") ?? "";
+  return <ServiceRequestTrackContent key={number} number={number} />;
+}
+
+function ServiceRequestTrackContent({ number }: { number: string }) {
   const [, setLocation] = useLocation();
-  const number = new URLSearchParams(window.location.search).get("number") ?? "";
   const [request, setRequest] = useState<ServiceRequest | null>(null);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
@@ -35,14 +40,18 @@ export default function ServiceRequestTrack() {
       setLoading(false);
       return;
     }
-    fetch(`/api/customer-service-requests/by-number/${encodeURIComponent(number)}`, { credentials: "include" })
+    const controller = new AbortController();
+    setRequest(null); setError(""); setLoading(true);
+    fetch(`/api/customer-service-requests/by-number/${encodeURIComponent(number)}`, { credentials: "include", signal: controller.signal })
       .then(async (response) => {
         const payload = await response.json();
         if (!response.ok) throw new Error(payload.error ?? "Request tidak ditemukan.");
-        setRequest(payload as ServiceRequest);
+        if (payload.requestNumber !== number) throw new Error("Referensi request tidak sesuai.");
+        if (!controller.signal.aborted) setRequest(payload as ServiceRequest);
       })
-      .catch((cause) => setError(cause instanceof Error ? cause.message : "Gagal memuat request."))
-      .finally(() => setLoading(false));
+      .catch((cause) => { if (!controller.signal.aborted) setError(cause instanceof Error ? cause.message : "Gagal memuat request."); })
+      .finally(() => { if (!controller.signal.aborted) setLoading(false); });
+    return () => controller.abort();
   }, [number, setLocation]);
 
   return (
@@ -58,7 +67,7 @@ export default function ServiceRequestTrack() {
           <CardContent>
             {loading && <div className="flex items-center gap-2 text-sm text-muted-foreground"><Loader2 className="h-4 w-4 animate-spin" /> Memuat request...</div>}
             {error && !loading && <p className="text-sm text-rose-600">{error}</p>}
-            {request && (
+            {request && !loading && !error && (
               <div className="space-y-5">
                 <div className="grid gap-3 sm:grid-cols-3">
                   <div><p className="text-xs text-muted-foreground">Referensi</p><p className="font-mono font-semibold">{request.requestNumber}</p></div>

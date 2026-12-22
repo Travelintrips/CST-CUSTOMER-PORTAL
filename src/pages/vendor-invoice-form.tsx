@@ -25,6 +25,10 @@ const INPUT = "w-full rounded-lg border border-slate-200 px-3 py-2 text-sm focus
 
 export default function VendorInvoiceFormPage() {
   const { token } = useParams<{ token: string }>();
+  return <VendorInvoiceFormPageContent key={token ?? ""} token={token} />;
+}
+
+function VendorInvoiceFormPageContent({ token }: { token?: string }) {
   const { t } = useLanguage();
   const [formData, setFormData] = useState<FormData | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -43,10 +47,11 @@ export default function VendorInvoiceFormPage() {
 
   useEffect(() => {
     if (!token) { setError(t("vendorInvoice.tokenNotFound", "Token tidak ditemukan")); setLoading(false); return; }
-    fetch(`/api/purchase-mini/${token}`)
+    fetch(`/api/purchase-mini/${encodeURIComponent(token ?? "")}`)
       .then(async r => {
         const d = await r.json() as FormData & { error?: string };
         if (!r.ok) throw new Error(d.error ?? t("vendorInvoice.errorGeneral", "Terjadi kesalahan"));
+        if (d.token !== token || !["pending", "submitted"].includes(d.status) || d.formType !== "vendor_invoice") throw new Error("Identitas atau status formulir tidak sesuai.");
         setFormData(d);
         if (d.targetName) setAccountHolder(d.targetName);
         if (d.payload?.grandTotal) setInvoiceAmount(String(d.payload.grandTotal));
@@ -57,20 +62,22 @@ export default function VendorInvoiceFormPage() {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!token || !formData || formData.token !== token || formData.status !== "pending" || submitting || submitted) return;
     if (!vendorInvoiceRef.trim()) { setSubmitError(t("vendorInvoice.errorInvoiceRef", "Nomor invoice wajib diisi")); return; }
-    if (!invoiceAmount || Number(invoiceAmount) <= 0) { setSubmitError(t("vendorInvoice.errorAmount", "Jumlah invoice wajib diisi")); return; }
+    if (!invoiceAmount || !Number.isFinite(Number(invoiceAmount)) || Number(invoiceAmount) <= 0) { setSubmitError(t("vendorInvoice.errorAmount", "Jumlah invoice wajib diisi")); return; }
     if (!bankAccount.trim()) { setSubmitError(t("vendorInvoice.errorBankAccount", "Nomor rekening wajib diisi")); return; }
 
     setSubmitting(true);
     setSubmitError(null);
     try {
-      const res = await fetch(`/api/purchase-mini/${token}`, {
+      const res = await fetch(`/api/purchase-mini/${encodeURIComponent(token ?? "")}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ vendorInvoiceRef, invoiceDate, invoiceAmount: Number(invoiceAmount), bankName, bankAccount, accountHolder, notes }),
       });
       const d = await res.json() as { success?: boolean; error?: string };
       if (!res.ok) throw new Error(d.error ?? t("vendorInvoice.errorFailed", "Gagal mengirim"));
+      if (d.success !== true) throw new Error("Konfirmasi penyimpanan tidak diterima.");
       setSubmitted(true);
     } catch (e: unknown) {
       setSubmitError((e as Error).message);

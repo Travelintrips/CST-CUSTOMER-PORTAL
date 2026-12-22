@@ -27,6 +27,10 @@ interface CustomerDataFormData {
 
 export default function CustomerDataFormPage() {
   const { token } = useParams<{ token: string }>();
+  return <CustomerDataFormPageContent key={token ?? ""} token={token} />;
+}
+
+function CustomerDataFormPageContent({ token }: { token?: string }) {
   const { t } = useLanguage();
   const [fieldValues, setFieldValues] = useState<Record<string, string>>({});
   const [submitted, setSubmitted] = useState(false);
@@ -40,7 +44,9 @@ export default function CustomerDataFormPage() {
         const err = await r.json().catch(() => ({})) as { error?: string };
         throw new Error(err.error ?? t("cdf.invalidLink", "Link tidak valid"));
       }
-      return r.json();
+      const value = await r.json() as CustomerDataFormData;
+      if (value.token !== token || !Array.isArray(value.fields)) throw new Error("Identitas formulir tidak sesuai.");
+      return value;
     },
     enabled: !!token,
   });
@@ -54,6 +60,7 @@ export default function CustomerDataFormPage() {
       });
       const result = await r.json() as { ok?: boolean; message?: string; error?: string };
       if (!r.ok) throw new Error(result.error ?? t("cdf.saveError", "Gagal menyimpan data"));
+      if (result.ok !== true) throw new Error("Konfirmasi penyimpanan tidak diterima.");
       return result;
     },
     onSuccess: () => { setSubmitted(true); setError(null); },
@@ -65,8 +72,8 @@ export default function CustomerDataFormPage() {
   };
 
   const handleSubmit = () => {
-    if (!data) return;
-    const missing = data.fields.filter((f) => f.required && !fieldValues[f.key] && !f.value);
+    if (!data || data.token !== token || data.alreadySubmitted || submitted || submitMutation.isPending) return;
+    const missing = data.fields.filter((f) => f.required && !(fieldValues[f.key] ?? f.value ?? "").trim());
     if (missing.length > 0) {
       setError(`${t("cdf.missingFields", "Harap isi field wajib:")} ${missing.map((f) => f.label).join(", ")}`);
       return;

@@ -58,6 +58,10 @@ const INPUT = "w-full rounded-lg border border-slate-200 px-3 py-2 text-sm focus
 
 export default function GoodsReceiptFormPage() {
   const { token } = useParams<{ token: string }>();
+  return <GoodsReceiptFormPageContent key={token ?? ""} token={token} />;
+}
+
+function GoodsReceiptFormPageContent({ token }: { token?: string }) {
   const { t } = useLanguage();
   const [formData, setFormData] = useState<FormData | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -74,10 +78,11 @@ export default function GoodsReceiptFormPage() {
 
   useEffect(() => {
     if (!token) { setError(t("gr.tokenMissing", "Token tidak ditemukan")); setLoading(false); return; }
-    fetch(`/api/purchase-mini/${token}`)
+    fetch(`/api/purchase-mini/${encodeURIComponent(token ?? "")}`)
       .then(async r => {
         const d = await r.json() as FormData & { error?: string };
         if (!r.ok) throw new Error(d.error ?? t("gr.loadError", "Terjadi kesalahan"));
+        if (d.token !== token || !["pending", "submitted"].includes(d.status) || d.formType !== "goods_receipt") throw new Error("Identitas atau status formulir tidak sesuai.");
         setFormData(d);
         if (d.targetName) setReceiverName(d.targetName);
         const items = d.payload?.items ?? [];
@@ -91,8 +96,14 @@ export default function GoodsReceiptFormPage() {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!token || !formData || formData.token !== token || formData.status !== "pending" || submitting || submitted) return;
     if (!receiverName.trim()) { setSubmitError(t("gr.receiverRequired", "Nama penerima wajib diisi")); return; }
     const items = formData?.payload?.items ?? [];
+    if (!items.length || items.some((item, i) => {
+      const received = Number(receivedQtys[i]);
+      const rejected = Number(rejectedQtys[i] ?? 0);
+      return !receivedQtys[i]?.trim() || !Number.isFinite(received) || !Number.isFinite(rejected) || !Number.isFinite(item.qtyOrdered) || received < 0 || rejected < 0 || received + rejected > item.qtyOrdered;
+    })) { setSubmitError("Jumlah penerimaan tidak valid."); return; }
     const receiptLines = items.map((item, i) => ({
       name: item.name,
       unit: item.unit,
@@ -105,13 +116,14 @@ export default function GoodsReceiptFormPage() {
     setSubmitting(true);
     setSubmitError(null);
     try {
-      const res = await fetch(`/api/purchase-mini/${token}`, {
+      const res = await fetch(`/api/purchase-mini/${encodeURIComponent(token ?? "")}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ receiverName, deliveryNote, notes, receiptLines }),
       });
       const d = await res.json() as { success?: boolean; error?: string };
       if (!res.ok) throw new Error(d.error ?? t("gr.submitError", "Gagal mengirim"));
+      if (d.success !== true) throw new Error("Konfirmasi penyimpanan tidak diterima.");
       setSubmitted(true);
     } catch (e: unknown) {
       setSubmitError((e as Error).message);
