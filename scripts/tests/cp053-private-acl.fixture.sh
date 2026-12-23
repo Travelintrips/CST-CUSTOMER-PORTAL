@@ -2,7 +2,7 @@
 # Dedicated PostgreSQL only, no published port or external network.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-image="\${CP053_PG_IMAGE:-postgres:17-alpine}"
+image="${CP053_PG_IMAGE:-postgres:17-alpine}"
 [[ "$image" == postgres:17-alpine || "$image" == postgres:17.6 ]] || exit 2
 name=cp053-acl-fixture-$(date +%s)-$$
 docker run --pull=never -d --network none --name "$name" --tmpfs /var/lib/postgresql/data -e POSTGRES_PASSWORD=cp053-fixture-only -e POSTGRES_DB=cp053_fixture "$image" >/dev/null
