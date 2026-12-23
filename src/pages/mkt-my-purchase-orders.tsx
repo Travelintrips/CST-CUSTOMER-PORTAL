@@ -341,11 +341,8 @@ export default function MktMyPurchaseOrdersPage() {
                 const vendor = getVendorDisplay(po);
 
                 return (
-                  <Card
-                    key={po.id}
-                    className="hover:shadow-sm transition-shadow cursor-pointer"
-                    onClick={() => setLocation(`/marketplace/my-purchase-orders/${po.id}`)}
-                  >
+                  <Link key={po.id} href={`/marketplace/my-purchase-orders/${po.id}`} aria-label={`${t("mktPurchaseOrders.pageTitle")} ${po.poNumber}`} className="block rounded-xl focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-600">
+                    <Card className="hover:shadow-sm transition-shadow cursor-pointer">
                     <CardContent className="p-4">
                       {/* Mobile layout */}
                       <div className="md:hidden space-y-2">
@@ -401,7 +398,8 @@ export default function MktMyPurchaseOrdersPage() {
                         <ChevronRight className="w-4 h-4 text-gray-400" />
                       </div>
                     </CardContent>
-                  </Card>
+                    </Card>
+                  </Link>
                 );
               })}
             </div>

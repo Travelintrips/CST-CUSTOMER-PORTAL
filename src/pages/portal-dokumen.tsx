@@ -50,23 +50,27 @@ export default function PortalDokumen() {
     if (!authed) setLocation("/login");
   }, [authed, setLocation]);
 
-  const { data: invoices = [], isLoading: invoicesLoading } = useQuery<DocItem[]>({
+  const { data: invoices = [], isLoading: invoicesLoading, isError: invoicesError, refetch: refetchInvoices } = useQuery<DocItem[]>({
     queryKey: ["portal-documents"],
     queryFn: async () => {
       const r = await fetch("/api/portal/me/invoices", { credentials: "include" });
-      if (!r.ok) return [];
-      return r.json() as Promise<DocItem[]>;
+      if (!r.ok) throw new Error("Daftar invoice gagal dimuat.");
+      const body: unknown = await r.json();
+      if (!Array.isArray(body)) throw new Error("Respons daftar invoice tidak valid.");
+      return body as DocItem[];
     },
     enabled: authed,
     staleTime: 60_000,
   });
 
-  const { data: operationalDocs = [], isLoading: operationalLoading } = useQuery<OperationalDoc[]>({
+  const { data: operationalDocs = [], isLoading: operationalLoading, isError: operationalError, refetch: refetchOperational } = useQuery<OperationalDoc[]>({
     queryKey: ["portal-operational-documents"],
     queryFn: async () => {
       const r = await fetch("/api/portal/me/documents", { credentials: "include", cache: "no-store" });
-      if (!r.ok) return [];
-      return r.json() as Promise<OperationalDoc[]>;
+      if (!r.ok) throw new Error("Dokumen operasional gagal dimuat.");
+      const body: unknown = await r.json();
+      if (!Array.isArray(body)) throw new Error("Respons dokumen operasional tidak valid.");
+      return body as OperationalDoc[];
     },
     enabled: authed,
     staleTime: 30_000,
@@ -86,7 +90,6 @@ export default function PortalDokumen() {
     (doc.reference ?? "").toLowerCase().includes(normalizedSearch) ||
     (doc.subtitle ?? "").toLowerCase().includes(normalizedSearch)
   );
-  const isLoading = invoicesLoading || operationalLoading;
 
   const dateLocale = locale.startsWith("ar") ? "ar-SA" : locale.startsWith("zh") ? "zh-CN" : locale.startsWith("fr") ? "fr-FR" : "id-ID";
 
@@ -127,16 +130,21 @@ export default function PortalDokumen() {
           <div className="px-6 py-4 border-b border-slate-100 flex items-center gap-3">
             <FolderOpen className="h-5 w-5 text-sky-600" />
             <h2 className="font-semibold text-slate-800">{t("portalDokumen.transactionDocs")}</h2>
-            {(invoices.length + operationalDocs.length) > 0 && (
+            {!invoicesError && !operationalError && (invoices.length + operationalDocs.length) > 0 && (
               <span className="ml-auto text-xs text-slate-400">
                 {t("portalDokumen.documentsCount").replace("{n}", String(invoices.length + operationalDocs.length))}
               </span>
             )}
           </div>
 
-          {isLoading ? (
+          {invoicesLoading ? (
             <div className="space-y-3 p-6">
               {[1, 2, 3].map(i => <div key={i} className="h-16 bg-slate-100 rounded-xl animate-pulse" />)}
+            </div>
+          ) : invoicesError ? (
+            <div role="alert" className="p-6 text-sm text-red-700">
+              <p>Daftar invoice gagal dimuat; ketersediaan dokumen belum terverifikasi.</p>
+              <Button size="sm" variant="outline" className="mt-2" onClick={() => void refetchInvoices()}>Coba lagi</Button>
             </div>
           ) : filteredInvoices.length > 0 ? (
             <div className="divide-y divide-slate-100">
@@ -209,7 +217,7 @@ export default function PortalDokumen() {
               <h2 className="font-semibold text-slate-800">Dokumen Operasional</h2>
               <p className="text-xs text-slate-400">Dokumen yang benar-benar tersedia dari request layanan, pembayaran, dan perjalanan.</p>
             </div>
-            {operationalDocs.length > 0 && (
+            {!operationalError && operationalDocs.length > 0 && (
               <span className="ml-auto text-xs text-slate-400">{operationalDocs.length} file</span>
             )}
           </div>
@@ -217,6 +225,11 @@ export default function PortalDokumen() {
           {operationalLoading ? (
             <div className="space-y-3 p-6">
               {[1, 2].map(i => <div key={i} className="h-16 bg-slate-100 rounded-xl animate-pulse" />)}
+            </div>
+          ) : operationalError ? (
+            <div role="alert" className="p-6 text-sm text-red-700">
+              <p>Dokumen operasional gagal dimuat; ketersediaan dokumen belum terverifikasi.</p>
+              <Button size="sm" variant="outline" className="mt-2" onClick={() => void refetchOperational()}>Coba lagi</Button>
             </div>
           ) : filteredOperationalDocs.length > 0 ? (
             <div className="divide-y divide-slate-100">

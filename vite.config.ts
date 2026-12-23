@@ -3,6 +3,8 @@ import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import path from "path";
 import runtimeErrorOverlay from "@replit/vite-plugin-runtime-error-modal";
+import { resolveHostingerDevFrontend } from "./scripts/cp031-hostinger-dev-frontend.mjs";
+const hostingerDev = resolveHostingerDevFrontend(process.env);
 
 const port = Number(process.env.PORT ?? "3000");
 
@@ -20,27 +22,27 @@ const apiServerUrl = parsedApiUrl.origin;
 // Development must keep browser requests relative so Vite proxies them to the
 // local Customer Portal API. A public API origin is only meaningful for a
 // production bundle served without the local proxy.
-const browserApiUrl =
+const browserApiUrl = hostingerDev?.apiBase ?? (
   process.env.NODE_ENV === "production"
     ? (process.env.VITE_API_PUBLIC_URL ?? "")
-    : "";
+    : "");
 
 export default defineConfig({
   base: basePath,
   define: {
     "import.meta.env.VITE_SUPABASE_URL": JSON.stringify(
-      process.env.VITE_SUPABASE_URL ??
+      hostingerDev?.url ?? process.env.VITE_SUPABASE_URL ??
       process.env.SUPABASE_URL ??
       ""
     ),
     "import.meta.env.VITE_SUPABASE_ANON_KEY": JSON.stringify(
-      process.env.VITE_SUPABASE_ANON_KEY ??
+      hostingerDev?.key ?? process.env.VITE_SUPABASE_ANON_KEY ??
       process.env.SUPABASE_ANON_KEY ??
       ""
     ),
-    "import.meta.env.VITE_SUPABASE_URL_DEV": JSON.stringify(process.env.VITE_SUPABASE_URL_DEV ?? process.env.SUPABASE_URL_DEV ?? ""),
-    "import.meta.env.VITE_SUPABASE_ANON_KEY_DEV": JSON.stringify(process.env.VITE_SUPABASE_ANON_KEY_DEV ?? process.env.SUPABASE_ANON_KEY_DEV ?? ""),
-    "import.meta.env.VITE_REPLIT_DEV_DOMAIN": JSON.stringify(process.env.REPLIT_DEV_DOMAIN ?? ""),
+    "import.meta.env.VITE_SUPABASE_URL_DEV": JSON.stringify(hostingerDev?.url ?? process.env.VITE_SUPABASE_URL_DEV ?? process.env.SUPABASE_URL_DEV ?? ""),
+    "import.meta.env.VITE_SUPABASE_ANON_KEY_DEV": JSON.stringify(hostingerDev?.key ?? process.env.VITE_SUPABASE_ANON_KEY_DEV ?? process.env.SUPABASE_ANON_KEY_DEV ?? ""),
+    "import.meta.env.VITE_REPLIT_DEV_DOMAIN": JSON.stringify(hostingerDev?.replitDomain ?? process.env.REPLIT_DEV_DOMAIN ?? ""),
     "import.meta.env.VITE_API_PUBLIC_URL": JSON.stringify(browserApiUrl),
     "import.meta.env.VITE_GOOGLE_MAPS_API_KEY": JSON.stringify(process.env.GOOGLE_MAPS_API_KEY ?? ""),
     // External map/routing service URLs — override via env var in production
@@ -58,8 +60,8 @@ export default defineConfig({
   plugins: [
     react(),
     tailwindcss(),
-    runtimeErrorOverlay(),
-    ...(process.env.NODE_ENV !== "production" &&
+    ...(!hostingerDev ? [runtimeErrorOverlay()] : []),
+    ...(!hostingerDev && process.env.NODE_ENV !== "production" &&
     process.env.REPL_ID !== undefined
       ? [
           await import("@replit/vite-plugin-cartographer").then((m) =>
@@ -128,7 +130,7 @@ export default defineConfig({
         "connect-src 'self' https: wss: ws: http://localhost:*",
         "media-src 'self' https: blob:",
         "worker-src 'self' blob:",
-        "frame-ancestors 'self' https://replit.com https://*.replit.dev https://*.sisko.replit.dev",
+        hostingerDev ? "frame-ancestors 'self'" : "frame-ancestors 'self' https://replit.com https://*.replit.dev https://*.sisko.replit.dev",
         "object-src 'none'",
         "base-uri 'self'",
       ].join("; "),

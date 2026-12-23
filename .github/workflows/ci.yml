@@ -35,8 +35,9 @@ jobs:
           fi
           node scripts/ensure-esbuild-executable.mjs
           test -x "$binary"
-      - run: node --test scripts/tests/build-provenance.node-test.mjs
-      - run: node --test scripts/tests/commercial-release-monitor.node-test.mjs
+      - run: node --test scripts/tests/build-provenance.node-test.mjs scripts/tests/commercial-release-monitor.node-test.mjs scripts/tests/production-monitor.node-test.mjs scripts/tests/portal-audit-hardening.node-test.mjs
+      - name: CP031 explicit Hostinger DEV frontend fence
+        run: node --test scripts/cp031-hostinger-dev-frontend.test.mjs
       - run: pnpm test
         env:
           SUPABASE_DATABASE_URL_DEV: postgresql://ci:ci@127.0.0.1:5432/ci
@@ -97,3 +98,58 @@ jobs:
             exit 1
           fi
           cat /tmp/customer-portal-runtime.log
+
+  distributed-rate-limit-postgres:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:17.6
+        env:
+          POSTGRES_DB: cp006_fixture
+          POSTGRES_USER: cp006_fixture
+          POSTGRES_PASSWORD: cp006-fixture-password
+        ports:
+          - 55432:5432
+        options: >-
+          --health-cmd "pg_isready -U cp006_fixture -d cp006_fixture"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          run_install: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: node --test scripts/tests/distributed-rate-limit.postgres-test.mjs
+        env:
+          CP006_ISOLATED_DB: "1"
+      - run: node --test scripts/tests/billing-lifecycle.postgres-test.mjs
+        env:
+          CP006_ISOLATED_DB: "1"
+          APP_ENV: test
+          NODE_ENV: test
+          SUPABASE_DATABASE_URL_DEV: postgresql://cp006_fixture:cp006-fixture-password@127.0.0.1:55432/cp006_fixture
+      - run: node --test scripts/tests/tenant-scope.postgres-test.mjs
+        env:
+          CP006_ISOLATED_DB: "1"
+      - run: node --test scripts/tests/otp-concurrency.postgres-test.mjs
+        env:
+          CP006_ISOLATED_DB: "1"
+      - run: node --test scripts/tests/rls-boundary.postgres-test.mjs
+        env:
+          CP006_ISOLATED_DB: "1"
+      - run: node --test scripts/tests/legacy-public-links.postgres-test.mjs
+        env:
+          CP006_ISOLATED_DB: "1"
+      - run: node --test scripts/tests/legacy-purchase-mini.postgres-test.mjs
+        env:
+          CP006_ISOLATED_DB: "1"
+      - run: node --test scripts/tests/legacy-customer-data.postgres-test.mjs
+        env:
+          CP006_ISOLATED_DB: "1"

@@ -60,6 +60,10 @@ test("packaging fixture distinguishes build, stale marker and mismatched CI",()=
     const head=git("rev-parse","HEAD"), stale=head===a?b:a;
     const first=build(root,head,stale);
     assert.equal(first.status,0,first.stderr);
+    const runtime = readFileSync(path.join(root,"dist/index.js"),"utf8");
+    assert.ok(runtime.includes('process.env.PORTAL_RELEASE_ID = "' + head + '"'));
+    assert.ok(runtime.indexOf("await loadSecrets(process.env)") < runtime.indexOf("process.env.PORTAL_RELEASE_ID ="));
+    assert.ok(!runtime.includes('process.env.PORTAL_RELEASE_ID = "' + stale + '"'));
     assert.deepEqual(manifest(root),{artifactReleaseId:head,source:"git-head",checkoutState:"clean",configuredMarkerStatus:"mismatch",configuredMarkerMatchesBuild:false});
     const mismatch=build(root,stale,stale);
     assert.notEqual(mismatch.status,0);
@@ -77,6 +81,7 @@ test("packaging fixture distinguishes build, stale marker and mismatched CI",()=
     assert.equal(localDirty.status,0,localDirty.stderr);
     assert.equal(manifest(root).artifactReleaseId,null);
     assert.equal(manifest(root).checkoutState,"modified");
+    assert.ok(readFileSync(path.join(root,"dist/index.js"),"utf8").includes('process.env.PORTAL_RELEASE_ID = "unknown"'));
     git("checkout","--","server/index.mjs");
     const recovered=build(root,head,head);
     assert.equal(recovered.status,0,recovered.stderr);

@@ -27,6 +27,10 @@ interface CustomerDataFormData {
 
 export default function CustomerDataFormPage() {
   const { token } = useParams<{ token: string }>();
+  return <CustomerDataFormPageContent key={token ?? ""} token={token} />;
+}
+
+function CustomerDataFormPageContent({ token }: { token?: string }) {
   const { t } = useLanguage();
   const [fieldValues, setFieldValues] = useState<Record<string, string>>({});
   const [submitted, setSubmitted] = useState(false);
@@ -40,7 +44,9 @@ export default function CustomerDataFormPage() {
         const err = await r.json().catch(() => ({})) as { error?: string };
         throw new Error(err.error ?? t("cdf.invalidLink", "Link tidak valid"));
       }
-      return r.json();
+      const value = await r.json() as CustomerDataFormData;
+      if (value.token !== token || !Array.isArray(value.fields)) throw new Error("Identitas formulir tidak sesuai.");
+      return value;
     },
     enabled: !!token,
   });
@@ -54,6 +60,7 @@ export default function CustomerDataFormPage() {
       });
       const result = await r.json() as { ok?: boolean; message?: string; error?: string };
       if (!r.ok) throw new Error(result.error ?? t("cdf.saveError", "Gagal menyimpan data"));
+      if (result.ok !== true) throw new Error("Konfirmasi penyimpanan tidak diterima.");
       return result;
     },
     onSuccess: () => { setSubmitted(true); setError(null); },
@@ -65,8 +72,8 @@ export default function CustomerDataFormPage() {
   };
 
   const handleSubmit = () => {
-    if (!data) return;
-    const missing = data.fields.filter((f) => f.required && !fieldValues[f.key] && !f.value);
+    if (!data || data.token !== token || data.alreadySubmitted || submitted || submitMutation.isPending) return;
+    const missing = data.fields.filter((f) => f.required && !(fieldValues[f.key] ?? f.value ?? "").trim());
     if (missing.length > 0) {
       setError(`${t("cdf.missingFields", "Harap isi field wajib:")} ${missing.map((f) => f.label).join(", ")}`);
       return;
@@ -119,7 +126,7 @@ export default function CustomerDataFormPage() {
           <p className="text-gray-500 text-sm mb-4">
             {data.alreadySubmitted && !submitted
               ? `${t("cdf.alreadySubmittedPrefix", "Anda sudah mengisi form ini sebelumnya pada")} ${data.submittedAt ? new Date(data.submittedAt).toLocaleString("id-ID") : t("cdf.pastTime", "waktu lalu")}.`
-              : t("cdf.savedDesc", "Data Anda berhasil disimpan. Tim B2B Marketplace and Logistic akan segera memprosesnya.")}
+              : t("cdf.savedDesc", "Data Anda tersimpan untuk pemeriksaan tim B2B Marketplace and Logistic. Data order belum diubah.")}
           </p>
           <div className="bg-blue-50 border border-blue-200 rounded-xl px-4 py-3 text-blue-700 text-sm">
             {t("cdf.thankYou", "Terima kasih! Kami akan menghubungi Anda jika ada informasi lebih lanjut.")}
@@ -206,7 +213,7 @@ export default function CustomerDataFormPage() {
         {otherFields.filter((f) => f.value).length > 0 && (
           <div className="bg-white rounded-2xl shadow p-5">
             <h2 className="text-sm font-semibold text-gray-700 mb-1">{t("cdf.existingDataTitle", "Data yang Sudah Ada")}</h2>
-            <p className="text-xs text-gray-500 mb-4">{t("cdf.existingDataNote", "Anda bisa mengubah data ini jika ada kesalahan")}</p>
+            <p className="text-xs text-gray-500 mb-4">{t("cdf.existingDataNote", "Ajukan koreksi jika ada kesalahan; perubahan order memerlukan pemeriksaan.")}</p>
             <div className="space-y-3">
               {otherFields.filter((f) => f.value).map((field) => (
                 <div key={field.key}>

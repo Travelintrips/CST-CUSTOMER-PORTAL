@@ -46,9 +46,9 @@ function SuccessState({ refNumber }: { refNumber?: string | null }) {
             <path strokeLinecap="round" strokeLinejoin="round" d="M5 13l4 4L19 7" />
           </svg>
         </div>
-        <h2 className="text-xl font-semibold text-slate-800 mb-2">{t("gr.successTitle", "Penerimaan Dikonfirmasi!")}</h2>
+        <h2 className="text-xl font-semibold text-slate-800 mb-2">{t("gr.successTitle", "Data Penerimaan Terkirim!")}</h2>
         {refNumber && <p className="text-xs text-slate-400 mb-2">Ref PO: {refNumber}</p>}
-        <p className="text-sm text-slate-500">{t("gr.successDesc", "Data penerimaan barang/jasa telah dicatat oleh sistem.")}</p>
+        <p className="text-sm text-slate-500">{t("gr.successDesc", "Data penerimaan barang/jasa telah diterima untuk pemeriksaan.")}</p>
       </div>
     </div>
   );
@@ -58,6 +58,10 @@ const INPUT = "w-full rounded-lg border border-slate-200 px-3 py-2 text-sm focus
 
 export default function GoodsReceiptFormPage() {
   const { token } = useParams<{ token: string }>();
+  return <GoodsReceiptFormPageContent key={token ?? ""} token={token} />;
+}
+
+function GoodsReceiptFormPageContent({ token }: { token?: string }) {
   const { t } = useLanguage();
   const [formData, setFormData] = useState<FormData | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -74,10 +78,11 @@ export default function GoodsReceiptFormPage() {
 
   useEffect(() => {
     if (!token) { setError(t("gr.tokenMissing", "Token tidak ditemukan")); setLoading(false); return; }
-    fetch(`/api/purchase-mini/${token}`)
+    fetch(`/api/purchase-mini/${encodeURIComponent(token ?? "")}`)
       .then(async r => {
         const d = await r.json() as FormData & { error?: string };
         if (!r.ok) throw new Error(d.error ?? t("gr.loadError", "Terjadi kesalahan"));
+        if (d.token !== token || !["pending", "submitted"].includes(d.status) || d.formType !== "goods_receipt") throw new Error("Identitas atau status formulir tidak sesuai.");
         setFormData(d);
         if (d.targetName) setReceiverName(d.targetName);
         const items = d.payload?.items ?? [];
@@ -91,8 +96,14 @@ export default function GoodsReceiptFormPage() {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!token || !formData || formData.token !== token || formData.status !== "pending" || submitting || submitted) return;
     if (!receiverName.trim()) { setSubmitError(t("gr.receiverRequired", "Nama penerima wajib diisi")); return; }
     const items = formData?.payload?.items ?? [];
+    if (!items.length || items.some((item, i) => {
+      const received = Number(receivedQtys[i]);
+      const rejected = Number(rejectedQtys[i] ?? 0);
+      return !receivedQtys[i]?.trim() || !Number.isFinite(received) || !Number.isFinite(rejected) || !Number.isFinite(item.qtyOrdered) || received < 0 || rejected < 0 || received + rejected > item.qtyOrdered;
+    })) { setSubmitError("Jumlah penerimaan tidak valid."); return; }
     const receiptLines = items.map((item, i) => ({
       name: item.name,
       unit: item.unit,
@@ -105,13 +116,14 @@ export default function GoodsReceiptFormPage() {
     setSubmitting(true);
     setSubmitError(null);
     try {
-      const res = await fetch(`/api/purchase-mini/${token}`, {
+      const res = await fetch(`/api/purchase-mini/${encodeURIComponent(token ?? "")}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ receiverName, deliveryNote, notes, receiptLines }),
       });
       const d = await res.json() as { success?: boolean; error?: string };
       if (!res.ok) throw new Error(d.error ?? t("gr.submitError", "Gagal mengirim"));
+      if (d.success !== true) throw new Error("Konfirmasi penyimpanan tidak diterima.");
       setSubmitted(true);
     } catch (e: unknown) {
       setSubmitError((e as Error).message);
@@ -126,8 +138,8 @@ export default function GoodsReceiptFormPage() {
   if (formData?.status === "submitted") return (
     <div className="min-h-screen bg-slate-50 flex items-center justify-center p-4">
       <div className="bg-white rounded-2xl shadow-md p-8 max-w-md w-full text-center">
-        <h2 className="text-lg font-semibold text-slate-800 mb-2">{t("gr.alreadyConfirmed", "Sudah Dikonfirmasi")}</h2>
-        <p className="text-sm text-slate-500">{t("gr.alreadyConfirmedDesc", "Penerimaan barang/jasa untuk PO ini sudah dikonfirmasi.")}</p>
+        <h2 className="text-lg font-semibold text-slate-800 mb-2">{t("gr.alreadyConfirmed", "Sudah Dikirim")}</h2>
+        <p className="text-sm text-slate-500">{t("gr.alreadyConfirmedDesc", "Data penerimaan untuk PO ini sudah dikirim untuk pemeriksaan.")}</p>
       </div>
     </div>
   );
@@ -147,7 +159,7 @@ export default function GoodsReceiptFormPage() {
           <div className="flex items-center gap-3 mb-1">
             <span className="text-3xl leading-none">📦</span>
             <div>
-              <h1 className="text-xl font-bold text-slate-800">{formData?.title ?? t("gr.pageTitle", "Konfirmasi Penerimaan")}</h1>
+              <h1 className="text-xl font-bold text-slate-800">{formData?.title ?? t("gr.pageTitle", "Kirim Data Penerimaan")}</h1>
               {formData?.refNumber && <p className="text-xs text-teal-600 font-medium mt-0.5">PO: {formData.refNumber}</p>}
             </div>
           </div>
@@ -161,7 +173,7 @@ export default function GoodsReceiptFormPage() {
 
         {/* Status */}
         <div className="bg-teal-50 border border-teal-200 rounded-2xl px-5 py-3 text-sm text-teal-700 font-medium">
-          🚚 {t("gr.statusLabel", "Status PO: Menunggu Konfirmasi Penerimaan")}
+          🚚 {t("gr.statusLabel", "Status PO: Menunggu Kirim Data Penerimaan")}
         </div>
 
         <form onSubmit={handleSubmit} className="space-y-4">
@@ -250,7 +262,7 @@ export default function GoodsReceiptFormPage() {
 
           <button type="submit" disabled={submitting}
             className="w-full h-12 bg-teal-600 hover:bg-teal-700 text-white font-semibold rounded-xl transition-colors disabled:opacity-50">
-            {submitting ? t("gr.submitting", "Menyimpan...") : t("gr.submitBtn", "Konfirmasi Penerimaan")}
+            {submitting ? t("gr.submitting", "Menyimpan...") : t("gr.submitBtn", "Kirim Data Penerimaan")}
           </button>
         </form>
       </div>
