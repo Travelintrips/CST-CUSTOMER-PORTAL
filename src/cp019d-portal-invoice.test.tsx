@@ -61,7 +61,7 @@ describe("CP019D Customer Portal invoice acceptance (synthetic DOM)",()=>{
     expect(screen.queryByRole("heading",{name:"INV-CP019D"})).toBeNull();
     fireEvent.click(screen.getByRole("button",{name:"Tutup"}));
     wrong=true;fireEvent.click(screen.getAllByRole("button",{name:"Lihat detail"})[1]);
-    expect(await screen.findByText("Identitas invoice tidak sesuai.")).toBeTruthy();
+    expect(await screen.findByText("Detail invoice tidak sesuai dengan invoice yang dipilih.")).toBeTruthy();
     expect(screen.queryByRole("button",{name:"Ajukan pembayaran"})).toBeNull();
     expect(fetcher.mock.calls.filter(([,o])=>o?.method==="POST")).toHaveLength(0);
   });
