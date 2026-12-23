@@ -3,7 +3,7 @@ import { useParams } from "wouter";
 import { useLanguage } from "@/i18n/LanguageContext";
 
 type Item = { name: string; unit: string; qty: number; unitCost: number; subtotal: number };
-type Payload = { items?: Item[]; poNumber?: string; vendorName?: string; currency?: string; totalAmount?: number; taxAmount?: number; grandTotal?: number };
+type Payload = { items?: Item[]; poNumber?: string; vendorName?: string; currency?: string; totalAmount?: number; taxAmount?: number; grandTotal?: number; invoiceDate?: string };
 type FormData = {
   token: string; formType: string; refNumber: string | null; title: string | null;
   notes: string | null; targetName: string | null; status: string;
@@ -55,6 +55,7 @@ function VendorInvoiceFormPageContent({ token }: { token?: string }) {
         setFormData(d);
         if (d.targetName) setAccountHolder(d.targetName);
         if (d.payload?.grandTotal) setInvoiceAmount(String(d.payload.grandTotal));
+        if (d.payload?.invoiceDate) setInvoiceDate(d.payload.invoiceDate);
       })
       .catch((e: Error) => setError(e.message))
       .finally(() => setLoading(false));
@@ -112,7 +113,7 @@ function VendorInvoiceFormPageContent({ token }: { token?: string }) {
         </div>
         <h2 className="text-xl font-semibold text-slate-800 mb-2">{t("vendorInvoice.successTitle", "Invoice Terkirim!")}</h2>
         {formData?.refNumber && <p className="text-xs text-slate-400 mb-2">{t("vendorInvoice.successRefLabel", "Ref PO:")} {formData.refNumber}</p>}
-        <p className="text-sm text-slate-500">{t("vendorInvoice.successDesc", "Invoice Anda telah kami terima. Tim keuangan akan memproses pembayaran sesuai syarat yang disepakati.")}</p>
+        <p className="text-sm text-slate-500">{t("vendorInvoice.successDesc", "Invoice Anda tersimpan untuk pemeriksaan Finance. Jurnal dan pembayaran belum diproses.")}</p>
       </div>
     </div>
   );

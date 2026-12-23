@@ -46,6 +46,22 @@ test("CP-049 purchase request and receipt intake, immutable quantity/cost, vendo
     if(!(await pool.query("select to_regnamespace('portal_rate_limit') as ns")).rows[0].ns) await pool.query(readFileSync(new URL("../../supabase/migrations/20261219190000_portal_distributed_rate_limit.sql",import.meta.url),"utf8"));
     const scope=(await pool.query("select pg_get_constraintdef(oid) as def from pg_constraint where conrelid='portal_rate_limit.buckets'::regclass and conname='buckets_scope_check'")).rows[0].def;
     if(!scope.includes("legacy-purchase-mini:ip")) await pool.query(readFileSync(new URL("../../supabase/migrations/20261222220000_legacy_link_rate_limit.sql",import.meta.url),"utf8"));
+    const g="1".repeat(48),h="2".repeat(48),bad="3".repeat(48);
+    await pool.query(`create table public.vendor_invoices(id int primary key,company_id int,invoice_number text,supplier_name text,supplier_id int,po_id int,currency text,status text,grand_total numeric,total_amount numeric,tax_amount numeric,invoice_date timestamp);
+      create table public.purchase_documents(id int primary key,company_id int,supplier_id int,doc_number text,kind text,status text);
+      insert into public.vendor_invoices values(201,1,'QA-VI-201','QA Vendor',5,301,'IDR','draft',111,100,11,'2026-12-21');
+      insert into public.purchase_documents values(301,1,5,'QA-PO-301','order','confirmed');`);
+    await pool.query("insert into public.purchase_mini_forms(token,form_type,ref_number,target_name,purchase_doc_id) values($1,'vendor_invoice','QA-VI-201','QA Vendor',201),($2,'vendor_invoice','QA-VI-201','QA Vendor',201),($3,'vendor_invoice','QA-VI-201','Wrong Vendor',201)",[g,h,bad]);
+    const viBody={vendorInvoiceRef:"QA-EXT",invoiceDate:"2026-12-21",invoiceAmount:111,bankName:"QA Bank",bankAccount:"123456",accountHolder:"QA Vendor",notes:""};
+    assert.equal((await invoke(bad)).status,503);
+    assert.equal((await invoke(g)).value.payload.grandTotal,111);
+    assert.equal((await invoke(g,"POST",{...viBody,invoiceAmount:112})).status,400);
+    assert.equal((await invoke(g,"POST",{...viBody,invoiceDate:"2026-12-20"})).status,400);
+    assert.equal((await invoke(g,"POST",{...viBody,companyId:2})).status,400);
+    const viRace=await Promise.all([invoke(g,"POST",viBody),invoke(h,"POST",viBody)]);
+    assert.deepEqual(viRace.map(x=>x.status).sort(),[200,409]);
+    assert.equal((await pool.query("select status from public.vendor_invoices where id=201")).rows[0].status,"draft");
+    assert.equal((await pool.query("select count(*)::int n from public.purchase_mini_forms where purchase_doc_id=201 and status='submitted'")).rows[0].n,1);
     const base="http://127.0.0.1:18457";
     runtime=spawn(process.execPath,["--input-type=module","-e",`
       const db=await import("./server/db.mjs");
@@ -62,7 +78,8 @@ test("CP-049 purchase request and receipt intake, immutable quantity/cost, vendo
     assert.equal((await http(e,body)).status,409);
     assert.equal((await http(f,receipt)).status,200);
     assert.equal((await http(c,body)).status,503);
-    assert.equal((await pool.query("select attempts from portal_rate_limit.buckets where scope='legacy-purchase-mini:ip'")).rows[0].attempts,5);
+    assert.equal((await http(g)).status,200);
+    assert.equal((await pool.query("select attempts from portal_rate_limit.buckets where scope='legacy-purchase-mini:ip'")).rows[0].attempts,6);
     assert.equal((await pool.query("select order_id,purchase_doc_id from public.purchase_mini_forms where token=$1",[f])).rows[0].purchase_doc_id,102);
   }finally{
     if(runtime&&runtime.exitCode===null&&runtime.signalCode===null){runtime.kill("SIGTERM");await Promise.race([exited,delay(3000)]);if(runtime.exitCode===null&&runtime.signalCode===null){runtime.kill("SIGKILL");await exited;}}
