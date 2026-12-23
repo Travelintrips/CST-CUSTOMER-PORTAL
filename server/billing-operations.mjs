@@ -125,6 +125,20 @@ async function withTransaction(work, {verifyCustomerInvoiceAr = false, connect =
   }
 }
 
+// PostgreSQL REPEATABLE READ with existing FOR SHARE locks can reject a
+// concurrently updated row (40001). Retry only these read-only operations,
+// never the write transaction or external side effects.
+async function withBillingReadSnapshot(work) {
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      return await withTransaction(work, {consistentRead: true});
+    } catch (error) {
+      if (error?.code !== "40001") throw error;
+      if (attempt === 3) fail(409, "Data invoice berubah bersamaan; muat ulang untuk rekonsiliasi.");
+    }
+  }
+}
+
 async function accessibleCompanyIds(user, db = query) {
   const result = await db(
     `select company_id
@@ -361,7 +375,7 @@ async function loadInvoice(id, user, { db = query, admin = false, forUpdate = fa
 
 async function listInvoices(user, { admin = false } = {}) {
   if (admin) {
-    return withTransaction(async (db) => {
+    return withBillingReadSnapshot(async (db) => {
       const companies = await authorizedAdminPaymentCompanies(db,user);
       const result = await db(
         `select ${INVOICE_COLUMNS}
@@ -373,10 +387,10 @@ async function listInvoices(user, { admin = false } = {}) {
         [companies],
       );
       return (await attachReadAdjustments(db,result.rows)).map(mapInvoice);
-    }, {consistentRead: true});
+    });
   }
 
-  return withTransaction(async (db) => {
+  return withBillingReadSnapshot(async (db) => {
     const companyIds = await accessibleCompanyIds(user, db);
     const result = await db(
       `select ${INVOICE_COLUMNS}
@@ -388,7 +402,7 @@ async function listInvoices(user, { admin = false } = {}) {
       [user.id, companyIds],
     );
     return (await attachReadAdjustments(db,result.rows)).map(mapInvoice);
-  }, {consistentRead: true});
+  });
 }
 
 
@@ -502,7 +516,7 @@ export async function handleCustomerInvoices({ request, response, user, sendJson
       return;
     }
     if (request.method === "GET" && invoiceId != null) {
-      const detail = await withTransaction(async (db) => {
+      const detail = await withBillingReadSnapshot(async (db) => {
         const row = await loadInvoice(invoiceId, user, {db});
         await validateAdjustmentRead(db,[row]);
         return {
@@ -510,7 +524,7 @@ export async function handleCustomerInvoices({ request, response, user, sendJson
           payments: await paymentsForInvoice(row.id, row.company_id, db),
           lines: await linesForInvoice(row.id, db),
         };
-      }, {consistentRead: true});
+      });
       sendJson(response, 200, {
         ...mapInvoice(detail.row),
         paymentProof: await paymentProofForInvoice(detail.row),
@@ -958,7 +972,7 @@ export async function handleAdminInvoices({ request, response, user, sendJson, s
     return;
   }
   if (request.method === "GET" && invoiceId != null) {
-    const detail = await withTransaction(async (db) => {
+    const detail = await withBillingReadSnapshot(async (db) => {
       const companies = await authorizedAdminPaymentCompanies(db,user);
       const result = await db(
         `select ${INVOICE_COLUMNS} from public.sales_documents
@@ -973,7 +987,7 @@ export async function handleAdminInvoices({ request, response, user, sendJson, s
         payments: await paymentsForInvoice(row.id,row.company_id,db),
         lines: await linesForInvoice(row.id,db),
       };
-    }, {consistentRead: true});
+    });
     sendJson(response, 200, {
       ...mapInvoice(detail.row),
       paymentProof: await paymentProofForInvoice(detail.row),

@@ -208,6 +208,54 @@ try {
      await concurrentProjection(paths[0],cookie,true);
      await concurrentProjection(paths[1],cookie,false);
    }
+   // An adjustment that also changes amount_paid takes the invoice row lock.
+   // Finance FOR SHARE can raise 40001 under REPEATABLE READ; retry the entire
+   // read (including authorization), rather than return 500 or mixed data.
+   for(const cookie of [finance,owner]){
+     const path=financePaths[1];
+     let waiting;
+     await db.query("BEGIN");
+     try{
+       await db.query(`UPDATE sales_documents SET amount_paid=15 WHERE id=101;
+         UPDATE customer_portal_payment_refunds SET amount=15 WHERE payment_id=1;
+         UPDATE customer_portal_credit_notes SET amount=25 WHERE sales_document_id=101;
+         UPDATE accounting_entries SET total_debit=15,total_credit=15 WHERE id=903;
+         UPDATE accounting_entries SET total_debit=25,total_credit=25 WHERE id=904;
+         UPDATE ar_subledger SET paid_amount=15,outstanding_amount=60 WHERE invoice_id=101;`);
+       waiting=call(path,{cookie});waiting.catch(()=>{});
+       let blocked=false;
+       for(let i=0;i<200;i++){
+         await db.query("SELECT pg_stat_clear_snapshot()");
+         const q=await db.query(`select exists(select 1 from pg_stat_activity
+           where pid<>pg_backend_pid() and wait_event_type='Lock'
+           and query like '%from public.sales_documents%'
+           and query like '%for share%') as waiting`);
+         if(q.rows[0].waiting){blocked=true;break}
+         await delay(50);
+       }
+       assert.ok(blocked,"Finance did not reach invoice row lock barrier");
+       await db.query("COMMIT");
+       const afterWrite=await adjustmentSnapshot();
+       const response=await waiting;
+       assert.equal(response.status,200,JSON.stringify(response.body));
+       assert.deepEqual([response.body.creditNoteAmount,response.body.amountPaid,
+         response.body.outstanding,response.body.payments.find(p=>p.id===1).refundedAmount],[25,15,60,15]);
+       assert.deepEqual(await adjustmentSnapshot(),afterWrite);
+       console.log("CP056_CONCURRENT_ROW_LOCK_RETRY_PASS",cookie===finance?"Finance":"Owner");
+     } finally {
+       await db.query("ROLLBACK").catch(()=>{});
+       if(waiting)await waiting.catch(()=>{});
+       await db.query(`BEGIN;
+         UPDATE sales_documents SET amount_paid=20 WHERE id=101;
+         UPDATE customer_portal_payment_refunds SET amount=10 WHERE payment_id=1;
+         UPDATE customer_portal_credit_notes SET amount=15 WHERE sales_document_id=101;
+         UPDATE accounting_entries SET total_debit=10,total_credit=10 WHERE id=903;
+         UPDATE accounting_entries SET total_debit=15,total_credit=15 WHERE id=904;
+         UPDATE ar_subledger SET paid_amount=20,outstanding_amount=65 WHERE invoice_id=101;
+         COMMIT;`);
+       assert.deepEqual(await adjustmentSnapshot(),clean);
+     }
+   }
    const rejected=async(paths,sql,restore,otherStatus=200)=>{
      await db.query(sql);
      const malformed=await adjustmentSnapshot();
