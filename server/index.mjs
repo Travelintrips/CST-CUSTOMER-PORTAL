@@ -1571,6 +1571,16 @@ async function handlePortalCompatOrders(request, response, kind) {
 async function handlePortalDashboardStats(request, response) {
   const user = await requireUser(request, response);
   if (!user) return;
+  // Vendor dashboard shares this historical URL, but is not a customer.
+  // Never return customer AR or order aggregates based on vendor membership.
+  if (user.role === "vendor") {
+    await handleVendorPortalRoutes({request,response,user,url:new URL("http://portal.local/api/portal/vendor/dashboard-stats"),sendJson,sendError,sendEmpty});
+    return;
+  }
+  if (user.role !== "customer") {
+    sendError(response,403,"Akses dashboard pelanggan diperlukan.");
+    return;
+  }
   const companyIds = await getAccessibleCompanyIds(user);
   const params = [user.id, user.email, companyIds];
   const [logistic, product, service, trucking, airFreight, oceanFreight, invoices] = await Promise.all([
