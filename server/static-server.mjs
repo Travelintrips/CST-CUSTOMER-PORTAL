@@ -88,6 +88,9 @@ export async function serveStatic(request, response, pathname) {
     "Cache-Control": cacheControl,
     "Content-Type": CONTENT_TYPES[extension] ?? "application/octet-stream",
     "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    "X-Frame-Options": "DENY",
+    "Content-Security-Policy": "frame-ancestors 'none'; object-src 'none'; base-uri 'self'",
   });
   if (request.method === "HEAD") {
     response.end();

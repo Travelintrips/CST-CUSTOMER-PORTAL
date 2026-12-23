@@ -56,6 +56,10 @@ const INPUT = "w-full rounded-lg border border-slate-200 px-3 py-2 text-sm focus
 
 export default function PurchaseRequestFormPage() {
   const { token } = useParams<{ token: string }>();
+  return <PurchaseRequestFormPageContent key={token ?? ""} token={token} />;
+}
+
+function PurchaseRequestFormPageContent({ token }: { token?: string }) {
   const { t } = useLanguage();
   const [formData, setFormData] = useState<FormData | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -72,10 +76,11 @@ export default function PurchaseRequestFormPage() {
 
   useEffect(() => {
     if (!token) { setError(t("pr.tokenMissing", "Token tidak ditemukan")); setLoading(false); return; }
-    fetch(`/api/purchase-mini/${token}`)
+    fetch(`/api/purchase-mini/${encodeURIComponent(token ?? "")}`)
       .then(async r => {
         const d = await r.json() as FormData & { error?: string };
         if (!r.ok) throw new Error(d.error ?? t("pr.loadError", "Terjadi kesalahan"));
+        if (d.token !== token || !["pending", "submitted"].includes(d.status) || d.formType !== "purchase_request") throw new Error("Identitas atau status formulir tidak sesuai.");
         setFormData(d);
         if (d.targetName) setRequesterName(d.targetName);
       })
@@ -89,6 +94,7 @@ export default function PurchaseRequestFormPage() {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!token || !formData || formData.token !== token || formData.status !== "pending" || submitting || submitted) return;
     const validLines = lines.filter(l => l.name.trim());
     if (!requesterName.trim()) { setSubmitError(t("pr.requesterRequired", "Nama pengaju wajib diisi")); return; }
     if (validLines.length === 0) { setSubmitError(t("pr.itemRequired", "Minimal 1 item kebutuhan wajib diisi")); return; }
@@ -96,13 +102,14 @@ export default function PurchaseRequestFormPage() {
     setSubmitting(true);
     setSubmitError(null);
     try {
-      const res = await fetch(`/api/purchase-mini/${token}`, {
+      const res = await fetch(`/api/purchase-mini/${encodeURIComponent(token ?? "")}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ requesterName, department, requiredDate, notes, items: validLines }),
       });
       const d = await res.json() as { success?: boolean; error?: string };
       if (!res.ok) throw new Error(d.error ?? t("pr.submitError", "Gagal mengirim"));
+      if (d.success !== true) throw new Error("Konfirmasi penyimpanan tidak diterima.");
       setSubmitted(true);
     } catch (e: unknown) {
       setSubmitError((e as Error).message);

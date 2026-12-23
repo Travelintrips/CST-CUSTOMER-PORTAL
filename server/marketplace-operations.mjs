@@ -1,3 +1,4 @@
+import { tenantScopeSql } from "./tenant-scope.mjs";
 import { createHash } from "node:crypto";
 import { pool, query } from "./db.mjs";
 import { lockShipmentWithPoFirst } from "./marketplace-shipment-po-lock.mjs";
@@ -136,9 +137,8 @@ function normalizePaymentTerm(value) {
 
 function normalizeDpPercent(value) {
   const parsed = Number(value);
-  return Number.isFinite(parsed) && parsed > 0 && parsed < 100
-    ? Number(parsed.toFixed(2))
-    : null;
+  const rounded = Number(parsed.toFixed(2));
+  return Number.isFinite(parsed) && rounded > 0 && rounded < 100 ? rounded : null;
 }
 
 function paymentTermLabel(code, dpPercent = null) {
@@ -210,8 +210,9 @@ function requiredBeforeHandover(po, totals) {
 
 async function assertHandoverPaymentSatisfied(po, db) {
   const code = po.payment_term_code ?? normalizePaymentTerm(po.payment_terms_snapshot);
-  if (!code) {
-    fail(409, "Syarat pembayaran belum ditetapkan. Handover/pengiriman diblokir.");
+  if (!Object.hasOwn(PAYMENT_TERM_LABELS,code) ||
+      (code === "dp_after_receipt" && !normalizeDpPercent(po.payment_dp_percent))) {
+    fail(409, "Syarat pembayaran belum ditetapkan atau tidak valid. Handover/pengiriman diblokir.");
   }
   if (!["prepaid", "dp_after_receipt"].includes(code)) return;
   const totals = await paymentTotals(po, db);
@@ -317,22 +318,19 @@ function actor(user, actorType = "admin") {
   };
 }
 
-async function accessibleCompanyIds(user, db = query) {
+async function accessibleCompanyIds(user, db = query, lock = false) {
   const result = await db(
     `select company_id
        from public.portal_company_members
-      where portal_customer_id = $1 and is_active = true and company_id is not null`,
+      where portal_customer_id = $1 and is_active = true and company_id is not null
+      ${lock ? "order by company_id for share" : ""}`,
     [user.id],
   );
   return result.rows.map((row) => Number(row.company_id)).filter(Number.isInteger);
 }
 
 function ownerSql(alias = "r", start = 1) {
-  return `(
-    ${alias}.portal_customer_id = $${start}
-    or lower(coalesce(${alias}.buyer_email, '')) = lower($${start + 1})
-    or ${alias}.company_id = any($${start + 2}::int[])
-  )`;
+  return tenantScopeSql({ alias, emails: ["buyer_email"], customerParam: start, emailParam: start + 1, companyParam: start + 2 });
 }
 
 async function withTransaction(work, { beforeCommit } = {}) {
@@ -370,7 +368,7 @@ async function loadPo(poId, user, { client = query, forUpdate = false, isAdmin =
     return result.rows[0];
   }
 
-  const companyIds = await accessibleCompanyIds(user, client === query ? query : client);
+  const companyIds = await accessibleCompanyIds(user, client, forUpdate);
   const result = await client(
     `select po.*, r.rfq_number, r.portal_customer_id, r.buyer_email, r.buyer_name,
             r.delivery_address, r.buyer_phone
@@ -402,7 +400,7 @@ async function loadShipment(shipmentId, user, { client = query, forUpdate = fals
     return result.rows[0];
   }
 
-  const companyIds = await accessibleCompanyIds(user, client === query ? query : client);
+  const companyIds = await accessibleCompanyIds(user, client, forUpdate);
   const result = await client(
     `select s.*, po.po_number, po.status as po_status, po.rfq_id,
             r.portal_customer_id, r.buyer_email, r.buyer_name
@@ -1193,14 +1191,35 @@ async function createGoodsReceipt({ shipmentId, body, request, user, isAdmin }) 
   if (!["full", "partial", "rejected"].includes(receiptType)) fail(400, "Receipt type tidak valid.");
   const items = Array.isArray(body.items) ? body.items : [];
   if (!items.length) fail(400, "Goods receipt harus memiliki item.");
+  const shipmentItemIds = items.map(item => integer(item?.shipmentItemId, "Shipment item"));
+  if (new Set(shipmentItemIds).size !== shipmentItemIds.length) {
+    fail(400, "Shipment item tidak boleh dikirim lebih dari sekali dalam satu goods receipt.");
+  }
 
   return withTransaction(async (db) => {
-    const { shipment } = await lockPoThenShipment(db, shipmentId, user, isAdmin);
+    const { shipment, po } = await lockPoThenShipment(db, shipmentId, user, isAdmin);
     const existing = (await db(
       `select * from public.mkt_po_goods_receipts where shipment_id=$1 and idempotency_key=$2 limit 1`,
       [shipment.id, key],
     )).rows[0];
-    if (existing) return { alreadyProcessed: true, receipt: (await goodsReceipts(shipment.id, user, isAdmin, db)).find((row) => row.id === Number(existing.id)) };
+    if (existing) {
+      const receipt = (await goodsReceipts(shipment.id, user, isAdmin, db)).find((row) => row.id === Number(existing.id));
+      const matches = receipt && receipt.receiptType === receiptType &&
+        receipt.inspectionStatus === text(body.inspectionStatus, receiptType === "rejected" ? "failed" : "passed") &&
+        receipt.notes === text(body.notes) && receipt.items.length === items.length &&
+        items.every(item => receipt.items.some(saved =>
+          saved.shipmentItemId === Number(item.shipmentItemId) &&
+          Number(saved.receivedQty) === decimal(item.receivedQty, "Received qty") &&
+          Number(saved.acceptedQty) === decimal(item.acceptedQty ?? item.receivedQty, "Accepted qty") &&
+          Number(saved.rejectedQty) === decimal(item.rejectedQty ?? 0, "Rejected qty") &&
+          saved.condition === text(item.condition, "GOOD") && saved.notes === text(item.notes)
+        ));
+      if (!matches) fail(409, "Idempotency-Key sudah digunakan untuk penerimaan yang berbeda.");
+      return { alreadyProcessed: true, receipt };
+    }
+    if (["completed","closed","cancelled","vendor_rejected"].includes(po.status)) {
+      fail(409,"Purchase Order tidak dapat menerima goods receipt pada status ini.");
+    }
     if (!["arrived", "delivered", "partially_delivered"].includes(shipment.shipment_status)) {
       fail(409, "Goods receipt hanya dapat dibuat setelah shipment tiba.");
     }
@@ -1681,6 +1700,8 @@ async function submitPoPaymentProof({ poId, body, user }) {
       fail(409, "Bukti pembayaran sudah dikirim dan sedang menunggu pemeriksaan admin.");
     }
 
+    // Serialize identical proof reuse across different POs.
+    await db("select pg_advisory_xact_lock(hashtextextended($1, 481516))", [proofSha256]);
     const duplicate = (await db(
       `select id, po_id from public.mkt_po_payment_proofs where sha256=$1 limit 1`,
       [proofSha256],
@@ -1793,24 +1814,34 @@ async function submitPoPaymentProof({ poId, body, user }) {
 
 async function reviewPoPayment({ poId, action, body, user }) {
   if (!["verify", "reject"].includes(action)) fail(400, "Aksi pembayaran tidak valid.");
+  const proofId = integer(body?.proofId, "ID bukti pembayaran");
   return withTransaction(async (db) => {
+    await db("select pg_advisory_xact_lock($1,$2)", [481516, integer(poId,"PO")]);
     const po = await loadPo(poId, user, { client: db, forUpdate: true, isAdmin: true });
     const code = po.payment_term_code ?? normalizePaymentTerm(po.payment_terms_snapshot);
-    if (!code) fail(409, "Tetapkan syarat pembayaran terlebih dahulu.");
+    if (!Object.hasOwn(PAYMENT_TERM_LABELS, code) ||
+        (code === "dp_after_receipt" && !normalizeDpPercent(po.payment_dp_percent))) fail(409, "Tetapkan syarat pembayaran yang valid terlebih dahulu.");
 
     const proof = (await db(
       `select *
          from public.mkt_po_payment_proofs
-        where po_id=$1 and review_status='submitted'
-        order by submitted_at desc, id desc
+        where po_id=$1 and id=$2
         limit 1
         for update`,
-      [po.id],
+      [po.id,proofId],
     )).rows[0];
-    if (!proof) fail(409, "Tidak ada bukti pembayaran yang sedang menunggu pemeriksaan.");
+    if (!proof || proof.review_status !== "submitted") fail(409, "Bukti pembayaran sudah berubah atau tidak tersedia. Muat ulang halaman.");
+    const pending = (await db("select id from public.mkt_po_payment_proofs where po_id=$1 and review_status='submitted' limit 2", [po.id])).rows;
+    if (pending.length !== 1 || Number(pending[0].id) !== proofId) fail(409,"Bukti pembayaran pending tidak konsisten; perlu rekonsiliasi.");
 
     if (action === "verify") {
-      if (!proof.ocr_matches || Math.abs(Number(proof.ocr_amount) - Number(proof.expected_amount)) > 0.005) {
+      const gatewayPending = (await db(`select id from public.mkt_gateway_payments
+        where ref_kind='purchase'::payment_ref_kind and ref_id=$1 and provider='paylabs'::payment_provider
+          and status='pending'::payment_status and (expired_at is null or expired_at > now()) limit 1`,[po.id])).rows[0];
+      if (gatewayPending) fail(409,"Pembayaran Paylabs masih pending; perlu rekonsiliasi sebelum verifikasi manual.");
+      if (!proof.ocr_matches || !Number.isFinite(Number(proof.ocr_amount)) || !Number.isFinite(Number(proof.expected_amount)) ||
+          Number(proof.ocr_amount) <= 0 || Number(proof.expected_amount) <= 0 ||
+          Math.abs(Number(proof.ocr_amount) - Number(proof.expected_amount)) > 0.005) {
         fail(409, "Nominal OCR bukti tidak cocok dengan nominal pembayaran yang diajukan.");
       }
 
@@ -1824,8 +1855,8 @@ async function reviewPoPayment({ poId, action, body, user }) {
       await db(
         `update public.mkt_po_payment_proofs
             set review_status='approved', reviewed_by=$1, reviewed_at=now(), rejection_reason=null
-          where id=$2`,
-        [reviewer, proof.id],
+          where id=$2 and po_id=$3 and review_status='submitted'`,
+        [reviewer, proof.id,po.id],
       );
 
       const afterTotals = await paymentTotals(po, db);
@@ -1881,18 +1912,18 @@ async function reviewPoPayment({ poId, action, body, user }) {
     await db(
       `update public.mkt_po_payment_proofs
           set review_status='rejected', rejection_reason=$1, reviewed_by=$2, reviewed_at=now()
-        where id=$3`,
-      [reason, reviewer, proof.id],
+        where id=$3 and po_id=$4 and review_status='submitted'`,
+      [reason, reviewer, proof.id,po.id],
     );
 
     const totals = await paymentTotals(po, db);
-    const paymentStatus = totals.receivedAmount > 0.005 ? "partially_paid" : "rejected";
+    const paymentStatus = totals.remainingAmount <= 0.005 ? "paid" : totals.receivedAmount > 0.005 ? "partially_paid" : "rejected";
     const updated = (await db(
       `update public.mkt_purchase_orders
           set payment_status=$1,
               payment_rejection_reason=$2,
-              payment_verified_at=null,
-              payment_verified_by=null,
+              payment_verified_at=case when $1='paid' then payment_verified_at else null end,
+              payment_verified_by=case when $1='paid' then payment_verified_by else null end,
               updated_at=now()
         where id=$3
         returning *`,

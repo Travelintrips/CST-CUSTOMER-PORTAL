@@ -473,6 +473,9 @@ describe("standalone Customer Portal API boundary", () => {
     const adminPortal = readFileSync(join(process.cwd(), "server/admin-portal.mjs"), "utf8");
     expect(adminPortal).toContain("set name = $1, phone = $2, role = $3");
     expect(adminPortal).toContain("case when $3 = 'customer' then $4 else null end");
+    // Vendor contacts may be shared, but the portal login number remains unique.
+    expect(adminPortal).toContain('if (phoneUsedByAnotherAccount && accountType !== "vendor")');
+    expect(adminPortal).toContain('const portalLoginPhone = phoneUsedByAnotherAccount && accountType === "vendor"');
     expect(adminPortal).toContain("[fullName, portalLoginPhone, accountType, customerType, profileCompanyName, ctx.user.id]");
   });
 
@@ -502,10 +505,21 @@ describe("standalone Customer Portal API boundary", () => {
     const hostinger = readFileSync(join(process.cwd(), "scripts/prepare-hostinger.mjs"), "utf8");
     expect(server).toContain('releaseId: process.env.PORTAL_RELEASE_ID ?? "local-development"');
     expect(hostinger).toContain("process.env.GITHUB_SHA");
-    expect(hostinger).toContain('process.env.PORTAL_RELEASE_ID ||= ${JSON.stringify(releaseId)}');
-    expect(workflow).toContain('expected_sha="${GITHUB_SHA}"');
-    expect(workflow).toContain('release_id="$(printf');
-    expect(workflow).toContain('if [ "$release_id" = "$expected_sha" ]; then');
+    expect(hostinger).toContain('process.env.PORTAL_RELEASE_ID = ${JSON.stringify(releaseId)}');
+    expect(hostinger.indexOf("await loadSecrets(process.env)")).toBeLessThan(
+      hostinger.indexOf("process.env.PORTAL_RELEASE_ID ="),
+    );
+    const monitor = readFileSync(join(process.cwd(), "scripts/monitor-production.mjs"), "utf8");
+    const publicMonitor = readFileSync(join(process.cwd(), "server/public-monitor.mjs"), "utf8");
+    const ci = readFileSync(join(process.cwd(), ".github/workflows/ci.yml"), "utf8");
+    expect(workflow).toContain("run: node scripts/monitor-production.mjs stable");
+    expect(workflow).toContain("run: node scripts/monitor-production.mjs release");
+    expect(monitor).toContain("const expectedRelease = process.env.GITHUB_SHA");
+    expect(monitor).toContain('inspectPublicProduction({origin, expectedRelease, mode:"release"})');
+    expect(monitor).toContain("consecutiveRequired = 3");
+    expect(publicMonitor).toContain("!validRelease(expectedRelease)");
+    expect(publicMonitor).toContain("b.releaseId !== expectedRelease");
+    expect(ci).toContain("scripts/tests/production-monitor.node-test.mjs");
   });
 
   it("preserves vendor featured payment references and signs private proof paths", () => {

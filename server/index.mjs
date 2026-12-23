@@ -1,3 +1,9 @@
+import { handleLegacyCustomerData } from "./legacy-customer-data.mjs";
+import { handleLegacyPurchaseMini } from "./legacy-purchase-mini.mjs";
+import { matchLegacyPublicLink, handleLegacyPublicLink } from "./legacy-public-links.mjs";
+import { isIsolatedTestAuthEnabled } from "./portal-security-contract.mjs";
+import { tenantScopeSql } from "./tenant-scope.mjs";
+import { createDistributedRateLimiter, trustedRateLimitPeer } from "./distributed-rate-limit.mjs";
 import http from "node:http";
 import { timingSafeEqual } from "node:crypto";
 import { serveStatic } from "./static-server.mjs";
@@ -6,6 +12,7 @@ import {
   closeDatabase,
   databaseConnectionSource,
   databaseEnvironment,
+  pool,
   query,
 } from "./db.mjs";
 import {
@@ -31,6 +38,7 @@ import {
   handleVerification,
 } from "./admin-portal.mjs";
 import { checkStorageReadiness, signedDocumentUrl, signedPaymentProofUrl, uploadPaymentProof, uploadPublicAsset, uploadOrderDocument } from "./storage.mjs";
+import { validCustomerDocumentPath } from "./document-upload-security.mjs";
 import { resolveCustomerPortalFonnteToken } from "./fonnte-config.mjs";
 import { handleMarketplaceRoute } from "./marketplace-service.mjs";
 import { handleDevCustomerMarketplaceQuote } from "./customer-marketplace-rfq.mjs";
@@ -403,26 +411,27 @@ async function findPortalUser(id) {
   return result.rows[0] ?? null;
 }
 
+async function resolveSessionUser(session) {
+  if (!session) return null;
+  const user = await findPortalUser(session.id);
+  if (!user || !["active", null, undefined].includes(user.account_status)) return null;
+  // A signature alone does not prove the account or privileges are still current.
+  if (
+    String(session.email ?? "").trim().toLowerCase() !== String(user.email ?? "").trim().toLowerCase()
+    || String(session.role ?? "") !== String(user.role ?? "")
+    || Number(session.authVersion ?? 0) !== Number(user.auth_version ?? 0)
+  ) return null;
+  return user;
+}
+
 async function requireUser(request, response) {
   const session = getSession(request);
   if (!session) {
     sendError(response, 401, "Authentication required.");
     return null;
   }
-
-  const user = await findPortalUser(session.id);
-  if (!user || !["active", null, undefined].includes(user.account_status)) {
-    sendError(response, 401, "Session is no longer valid.");
-    return null;
-  }
-  // Authorization claims in the signed token are only hints. Always require
-  // the current database identity to match so email/role changes invalidate
-  // older bearer tokens instead of preserving stale privileges for 7 days.
-  if (
-    String(session.email ?? "").trim().toLowerCase() !== String(user.email ?? "").trim().toLowerCase()
-    || String(session.role ?? "") !== String(user.role ?? "")
-    || Number(session.authVersion ?? 0) !== Number(user.auth_version ?? 0)
-  ) {
+  const user = await resolveSessionUser(session);
+  if (!user) {
     sendError(response, 401, "Session is no longer valid.");
     return null;
   }
@@ -813,8 +822,8 @@ async function handleReadiness(response) {
 }
 
 async function handleDevLogin(request, response) {
-  if (IS_PRODUCTION || DEV_PUBLIC_SINGLE_LOGIN) {
-    sendError(response, 404, "Development login is not available on this portal.");
+  if (!isIsolatedTestAuthEnabled()) {
+    sendError(response, 404, "Development login is disabled in production.");
     return;
   }
 
@@ -866,7 +875,7 @@ async function handleSetCookie(request, response) {
   const authorization = request.headers.authorization ?? "";
   const token = authorization.startsWith("Bearer ") ? authorization.slice(7).trim() : "";
   const session = verifySession(token);
-  if (!session) {
+  if (!await resolveSessionUser(session)) {
     sendError(response, 401, "Invalid session token.");
     return;
   }
@@ -1023,12 +1032,13 @@ async function handleBootstrap(request, response, url) {
   sendJson(response, 200, await bootstrapResponse(user, url.searchParams.get("returnTo"), customerContext));
 }
 
-async function getAccessibleCompanyIds(user) {
-  const result = await query(
+async function getAccessibleCompanyIds(user, db = query, lock = false) {
+  const result = await db(
     `select company_id
        from public.portal_company_members
       where portal_customer_id = $1
-        and is_active = true`,
+        and is_active = true
+      ${lock ? "order by company_id for share" : ""}`,
     [user.id],
   );
   return result.rows
@@ -1037,11 +1047,7 @@ async function getAccessibleCompanyIds(user) {
 }
 
 function portalOwnerPredicate(alias, emailColumn) {
-  return `(
-    ${alias}.portal_customer_id = $1
-    or lower(${alias}.${emailColumn}) = lower($2)
-    or ${alias}.company_id = any($3::int[])
-  )`;
+  return tenantScopeSql({ alias, emails: [emailColumn] });
 }
 
 async function getPortalOrganizationContext(user) {
@@ -1151,14 +1157,10 @@ async function handlePortalOrderFeed(request, response) {
               coalesce(o.grand_total, o.total_amount, o.total, 0) as grand_total,
               o.created_at
          from public.orders o
-        where (
-          lower(o.customer_email) = lower($1)
-          or lower(o.email) = lower($1)
-          or o.company_id = any($2::int[])
-        )
+        where ${tenantScopeSql({alias:"o",owner:null,emails:["customer_email","email"],customerParam:3,emailParam:1,companyParam:2})}
         order by o.created_at desc
         limit 100`,
-      [user.email, companyIds],
+      [user.email, companyIds, user.id],
     ),
     query(
       `select l.id, l.order_number, l.status, l.grand_total, l.created_at,
@@ -1192,9 +1194,7 @@ async function handlePortalOrderFeed(request, response) {
               t.alamat_pickup,t.alamat_delivery,
               coalesce(t.final_price,t.estimasi_total,0) as grand_total
          from public.trucking_booking_requests t
-        where t.portal_customer_id=$1
-           or t.customer_id=$1
-           or t.company_id=any($2::int[])
+        where ${tenantScopeSql({alias:"t",legacyOwner:"customer_id",companyParam:2})}
         order by t.created_at desc
         limit 100`,
       [user.id, companyIds],
@@ -1204,10 +1204,7 @@ async function handlePortalOrderFeed(request, response) {
               a.origin_airport,a.destination_airport,
               coalesce(a.grand_total,a.final_price_idr,a.estimated_price_idr,0) as grand_total
          from public.air_freight_orders a
-        where a.portal_customer_id=$1
-           or a.customer_id=$1
-           or lower(coalesce(a.customer_email,''))=lower($2)
-           or a.company_id=any($3::int[])
+        where ${tenantScopeSql({alias:"a",legacyOwner:"customer_id",emails:["customer_email"]})}
         order by a.created_at desc
         limit 100`,
       params,
@@ -1217,10 +1214,7 @@ async function handlePortalOrderFeed(request, response) {
               o.origin_port,o.destination_port,
               coalesce(o.grand_total,o.final_price_idr,o.estimated_price_idr,0) as grand_total
          from public.ocean_freight_orders o
-        where o.portal_customer_id=$1
-           or o.customer_id=$1
-           or lower(coalesce(o.customer_email,''))=lower($2)
-           or o.company_id=any($3::int[])
+        where ${tenantScopeSql({alias:"o",legacyOwner:"customer_id",emails:["customer_email"]})}
         order by o.created_at desc
         limit 100`,
       params,
@@ -1464,15 +1458,11 @@ async function handlePortalCompatOrders(request, response, kind) {
             set status = 'cancelled'
           where id = $1
             and status = 'draft'
-            and (
-              lower(coalesce(customer_email, '')) = lower($2)
-              or lower(coalesce(email, '')) = lower($2)
-              or company_id = any($3::int[])
-            )
+            and ${tenantScopeSql({owner:null,emails:["customer_email","email"],customerParam:4,emailParam:2,companyParam:3})}
           returning id, coalesce(id::text, '') as doc_number, status,
                     coalesce(grand_total, total_amount, total, 0) as grand_total,
                     created_at, items, line_items`,
-        [id, user.email, companyIds],
+        [id, user.email, companyIds, user.id],
       );
       if (!updated.rows[0]) {
         sendError(response, 404, "Order tidak ditemukan atau tidak dapat dibatalkan.");
@@ -1490,14 +1480,10 @@ async function handlePortalCompatOrders(request, response, kind) {
               coalesce(grand_total, total_amount, total, 0) as grand_total,
               created_at, items, line_items
          from public.orders
-        where (
-          lower(coalesce(customer_email, '')) = lower($1)
-          or lower(coalesce(email, '')) = lower($1)
-          or company_id = any($2::int[])
-        )
+        where ${tenantScopeSql({owner:null,emails:["customer_email","email"],customerParam:3,emailParam:1,companyParam:2})}
         order by created_at desc
         limit 100`,
-      [user.email, companyIds],
+      [user.email, companyIds, user.id],
     );
     sendJson(response, 200, result.rows.map(mapPortalOrder));
     return;
@@ -1515,11 +1501,7 @@ async function handlePortalCompatOrders(request, response, kind) {
             set status = 'Cancelled', updated_at = now()
           where id = $4
             and status in ('Order Received', 'New Order', 'draft')
-            and (
-              portal_customer_id = $1
-              or lower(coalesce(email, '')) = lower($2)
-              or company_id = any($3::int[])
-            )
+            and ${tenantScopeSql({emails:["email"]})}
           returning id, order_number, status, grand_total, created_at,
                     shipment_type, origin, destination`,
         params.concat(id),
@@ -1539,11 +1521,7 @@ async function handlePortalCompatOrders(request, response, kind) {
       `select id, order_number, status, grand_total, created_at,
               shipment_type, origin, destination
          from public.logistic_orders
-        where (
-          portal_customer_id = $1
-          or lower(coalesce(email, '')) = lower($2)
-          or company_id = any($3::int[])
-        )
+        where ${tenantScopeSql({emails:["email"]})}
         order by created_at desc
         limit 100`,
       [user.id, null, companyIds],
@@ -1560,11 +1538,7 @@ async function handlePortalCompatOrders(request, response, kind) {
     const result = await query(
       `select id, order_number, status, grand_total, created_at, tracking_token
          from public.portal_product_orders
-        where (
-          portal_customer_id = $1
-          or lower(coalesce(email, '')) = lower($2)
-          or company_id = any($3::int[])
-        )
+        where ${tenantScopeSql({emails:["email"]})}
         order by created_at desc
         limit 100`,
       params,
@@ -1582,12 +1556,7 @@ async function handlePortalCompatOrders(request, response, kind) {
       `select id, request_number, request_type, trade_type, status,
               total_estimated_price, total_quoted_price, package_name_snapshot, created_at
          from public.customer_service_requests
-        where (
-          portal_customer_id = $1
-          or customer_id = $1
-          or lower(coalesce(customer_email, '')) = lower($2)
-          or company_id = any($3::int[])
-        )
+        where ${tenantScopeSql({legacyOwner:"customer_id",emails:["customer_email"]})}
         order by created_at desc
         limit 100`,
       params,
@@ -1610,9 +1579,7 @@ async function handlePortalDashboardStats(request, response) {
               count(*) filter (where status not in ('Completed','Cancelled','completed','cancelled','delivered'))::int as active,
               count(*) filter (where status in ('Completed','completed','delivered','done'))::int as completed
          from public.logistic_orders
-        where portal_customer_id = $1
-           or lower(coalesce(email, '')) = lower($2)
-           or company_id = any($3::int[])`,
+        where ${tenantScopeSql({emails:["email"]})}`,
       params,
     ),
     query(
@@ -1620,9 +1587,7 @@ async function handlePortalDashboardStats(request, response) {
               count(*) filter (where status not in ('Completed','Cancelled','completed','cancelled','delivered'))::int as active,
               count(*) filter (where status in ('Completed','completed','delivered','done'))::int as completed
          from public.portal_product_orders
-        where portal_customer_id = $1
-           or lower(coalesce(email, '')) = lower($2)
-           or company_id = any($3::int[])`,
+        where ${tenantScopeSql({emails:["email"]})}`,
       params,
     ),
     query(
@@ -1630,10 +1595,7 @@ async function handlePortalDashboardStats(request, response) {
               count(*) filter (where status not in ('completed','cancelled','done','rejected'))::int as active,
               count(*) filter (where status in ('completed','done'))::int as completed
          from public.customer_service_requests
-        where portal_customer_id = $1
-           or customer_id = $1
-           or lower(coalesce(customer_email, '')) = lower($2)
-           or company_id = any($3::int[])`,
+        where ${tenantScopeSql({legacyOwner:"customer_id",emails:["customer_email"]})}`,
       params,
     ),
     query(
@@ -1641,20 +1603,15 @@ async function handlePortalDashboardStats(request, response) {
               count(*) filter (where status not in ('completed','cancelled'))::int as active,
               count(*) filter (where status = 'completed')::int as completed
          from public.trucking_booking_requests
-        where portal_customer_id = $1
-           or customer_id = $1
-           or company_id = any($3::int[])`,
-      params,
+        where ${tenantScopeSql({legacyOwner:"customer_id",companyParam:2})}`,
+      [user.id, companyIds],
     ),
     query(
       `select count(*)::int as total,
               count(*) filter (where coalesce(tracking_status,status) not in ('completed','delivered','cancelled'))::int as active,
               count(*) filter (where coalesce(tracking_status,status) in ('completed','delivered'))::int as completed
          from public.air_freight_orders
-        where portal_customer_id = $1
-           or customer_id = $1
-           or lower(coalesce(customer_email,'')) = lower($2)
-           or company_id = any($3::int[])`,
+        where ${tenantScopeSql({legacyOwner:"customer_id",emails:["customer_email"]})}`,
       params,
     ),
     query(
@@ -1662,10 +1619,7 @@ async function handlePortalDashboardStats(request, response) {
               count(*) filter (where coalesce(tracking_status,status) not in ('completed','delivered','cancelled'))::int as active,
               count(*) filter (where coalesce(tracking_status,status) in ('completed','delivered'))::int as completed
          from public.ocean_freight_orders
-        where portal_customer_id = $1
-           or customer_id = $1
-           or lower(coalesce(customer_email,'')) = lower($2)
-           or company_id = any($3::int[])`,
+        where ${tenantScopeSql({legacyOwner:"customer_id",emails:["customer_email"]})}`,
       params,
     ),
     query(
@@ -1674,7 +1628,7 @@ async function handlePortalDashboardStats(request, response) {
                 filter (where payment_status <> 'paid'), 0) as outstanding_amount
          from public.sales_documents
         where invoice_status = 'invoiced'
-          and (customer_id = $1 or company_id = any($2::int[]))`,
+          and ${tenantScopeSql({owner:"customer_id",companyParam:2})}`,
       [user.id, companyIds],
     ),
   ]);
@@ -1717,29 +1671,24 @@ function serviceItemResponse(row) {
   };
 }
 
-async function getOwnedServiceRequest(user, requestId) {
-  const companyIds = await getAccessibleCompanyIds(user);
-  const result = await query(
+async function getOwnedServiceRequest(user, requestId, db) {
+  const companyIds = await getAccessibleCompanyIds(user, db, true);
+  const result = await db(
     `select id, request_number, request_type, trade_type, order_mode,
             package_id, package_name_snapshot, pricing_mode, status,
             customer_name, customer_email, customer_phone, customer_company,
             notes, admin_notes, created_at, updated_at, submitted_at
        from public.customer_service_requests
       where id = $1
-        and (
-          portal_customer_id = $2
-          or customer_id = $2
-          or company_id = any($3::int[])
-          or lower(customer_email) = lower($4)
-        )
-      limit 1`,
+        and ${tenantScopeSql({legacyOwner:"customer_id",emails:["customer_email"],customerParam:2,companyParam:3,emailParam:4})}
+      limit 1 for update`,
     [requestId, user.id, companyIds, user.email],
   );
   return result.rows[0] ?? null;
 }
 
-async function getServiceRequestItems(requestId) {
-  const result = await query(
+async function getServiceRequestItems(requestId, db) {
+  const result = await db(
     `select id, item_type, service_category, sequence_no, title, description,
             form_data, required_documents, is_required, status,
             estimated_price, quoted_price
@@ -1775,7 +1724,37 @@ function serviceRequestResponse(row, items = []) {
   };
 }
 
+// Hold membership and parent-row locks across service-request reads/writes.
+// Publish the HTTP response only once commit succeeds (or a rejected operation is rolled back).
 async function handleCustomerServiceRoutes(request, response, url, user, body = {}) {
+  const client = await pool.connect();
+  const db = client.query.bind(client);
+  let outcome;
+  const reply = {
+    json: (status, value) => { outcome = { status, value }; },
+    error: (status, message) => { outcome = { status, value: { message } }; },
+    empty: (status) => { outcome = { status, empty: true }; },
+  };
+  let handled;
+  try {
+    await db("begin isolation level read committed");
+    handled = await handleCustomerServiceRoutesInTransaction(request, url, user, body, db, reply);
+    if (handled && !outcome) throw Error("Service request response missing");
+    await db(!handled || outcome.status >= 400 ? "rollback" : "commit");
+  } catch (error) {
+    await db("rollback").catch(() => {});
+    throw error;
+  } finally {
+    client.release();
+  }
+  if (handled) {
+    if (outcome.empty) sendEmpty(response, outcome.status);
+    else sendJson(response, outcome.status, outcome.value);
+  }
+  return handled;
+}
+
+async function handleCustomerServiceRoutesInTransaction(request, url, user, body, db, reply) {
   const pathMatch = url.pathname.match(/^\/api\/customer-service-requests\/(\d+)(?:\/(items|submit))?(?:\/(\d+))?$/);
   const trackMatch = url.pathname.match(/^\/api\/customer-service-requests\/by-number\/([^/]+)$/);
   const packageApplyMatch = url.pathname.match(/^\/api\/service-packages\/(\d+)\/apply\/(\d+)$/);
@@ -1783,35 +1762,30 @@ async function handleCustomerServiceRoutes(request, response, url, user, body = 
 
   if (request.method === "GET" && trackMatch) {
     const requestNumber = decodeURIComponent(trackMatch[1]);
-    const companyIds = await getAccessibleCompanyIds(user);
-    const result = await query(
+    const companyIds = await getAccessibleCompanyIds(user, db, true);
+    const result = await db(
       `select id, request_number, trade_type, status, notes, admin_notes,
               created_at, updated_at
          from public.customer_service_requests
         where request_number = $1
-          and (
-            portal_customer_id = $2
-            or customer_id = $2
-            or company_id = any($3::int[])
-            or lower(customer_email) = lower($4)
-          )
-        limit 1`,
+          and ${tenantScopeSql({legacyOwner:"customer_id",emails:["customer_email"],customerParam:2,companyParam:3,emailParam:4})}
+        limit 1 for update`,
       [requestNumber, user.id, companyIds, user.email],
     );
     const row = result.rows[0];
     if (!row) {
-      sendError(response, 404, "Service request tidak ditemukan.");
+      reply.error(404, "Service request tidak ditemukan.");
       return true;
     }
-    const items = await getServiceRequestItems(row.id);
-    const documents = await query(
+    const items = await getServiceRequestItems(row.id, db);
+    const documents = await db(
       `select id, file_name, document_type, verification_status
          from public.customer_service_request_documents
         where request_id = $1
         order by created_at, id`,
       [row.id],
     );
-    sendJson(response, 200, {
+    reply.json(200, {
       requestNumber: row.request_number,
       tradeType: row.trade_type,
       status: row.status,
@@ -1836,12 +1810,12 @@ async function handleCustomerServiceRoutes(request, response, url, user, body = 
   }
 
   if (request.method === "GET" && pathMatch && !pathMatch[2]) {
-    const row = await getOwnedServiceRequest(user, requestId);
+    const row = await getOwnedServiceRequest(user, requestId, db);
     if (!row) {
-      sendError(response, 404, "Service request tidak ditemukan.");
+      reply.error(404, "Service request tidak ditemukan.");
       return true;
     }
-    sendJson(response, 200, serviceRequestResponse(row, await getServiceRequestItems(row.id)));
+    reply.json(200, serviceRequestResponse(row, await getServiceRequestItems(row.id, db)));
     return true;
   }
 
@@ -1851,23 +1825,23 @@ async function handleCustomerServiceRoutes(request, response, url, user, body = 
     const tradeType = String(body.tradeType ?? "").trim().toUpperCase();
     const orderMode = String(body.orderMode ?? "ITEM_MANDIRI").trim().toUpperCase();
     if (!customerName || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(customerEmail)) {
-      sendError(response, 400, "Nama dan email customer wajib diisi.");
+      reply.error(400, "Nama dan email customer wajib diisi.");
       return true;
     }
     if (!["EXPORT", "IMPORT", "DOMESTIC"].includes(tradeType)) {
-      sendError(response, 400, "Trade type tidak valid.");
+      reply.error(400, "Trade type tidak valid.");
       return true;
     }
     if (!["ITEM_MANDIRI", "PAKET_BORONGAN"].includes(orderMode)) {
-      sendError(response, 400, "Order mode tidak valid.");
+      reply.error(400, "Order mode tidak valid.");
       return true;
     }
     if (customerEmail !== String(user.email ?? "").trim().toLowerCase()) {
-      sendError(response, 403, "Email service request harus menggunakan email akun yang sedang login.");
+      reply.error(403, "Email service request harus menggunakan email akun yang sedang login.");
       return true;
     }
-    const companyIds = await getAccessibleCompanyIds(user);
-    const result = await query(
+    const companyIds = await getAccessibleCompanyIds(user, db, true);
+    const result = await db(
       `insert into public.customer_service_requests (
          id, request_number, customer_id, customer_name, customer_email,
          customer_phone, customer_company, request_type, trade_type, order_mode,
@@ -1892,7 +1866,7 @@ async function handleCustomerServiceRoutes(request, response, url, user, body = 
         companyIds[0] ?? null,
       ],
     );
-    sendJson(response, 201, {
+    reply.json(201, {
       id: Number(result.rows[0].id),
       requestNumber: result.rows[0].request_number,
     });
@@ -1901,7 +1875,7 @@ async function handleCustomerServiceRoutes(request, response, url, user, body = 
 
   if (request.method === "GET" && url.pathname === "/api/service-packages") {
     const tradeType = String(url.searchParams.get("tradeType") ?? "").trim().toUpperCase();
-    const result = await query(
+    const result = await db(
       `select p.id, p.package_code, p.package_name, p.package_type,
               p.trade_type, p.description, p.pricing_mode, p.icon_emoji,
               i.id as item_id, i.item_type, i.item_title, i.is_required,
@@ -1940,23 +1914,23 @@ async function handleCustomerServiceRoutes(request, response, url, user, body = 
         });
       }
     }
-    sendJson(response, 200, [...packages.values()]);
+    reply.json(200, [...packages.values()]);
     return true;
   }
 
   if (request.method === "POST" && packageApplyMatch) {
     const packageId = Number(packageApplyMatch[1]);
     const targetRequestId = Number(packageApplyMatch[2]);
-    const serviceRequest = await getOwnedServiceRequest(user, targetRequestId);
+    const serviceRequest = await getOwnedServiceRequest(user, targetRequestId, db);
     if (!serviceRequest) {
-      sendError(response, 404, "Service request tidak ditemukan.");
+      reply.error(404, "Service request tidak ditemukan.");
       return true;
     }
     if (!["draft", "revision_requested"].includes(serviceRequest.status)) {
-      sendError(response, 409, "Service request sudah tidak dapat diubah.");
+      reply.error(409, "Service request sudah tidak dapat diubah.");
       return true;
     }
-    const packageResult = await query(
+    const packageResult = await db(
       `select id, package_name, trade_type
          from public.service_packages
         where id = $1 and is_active = true
@@ -1965,17 +1939,17 @@ async function handleCustomerServiceRoutes(request, response, url, user, body = 
     );
     const packageRow = packageResult.rows[0];
     if (!packageRow || String(packageRow.trade_type).toUpperCase() !== String(serviceRequest.trade_type).toUpperCase()) {
-      sendError(response, 400, "Paket tidak sesuai dengan trade type.");
+      reply.error(400, "Paket tidak sesuai dengan trade type.");
       return true;
     }
-    await query(
+    await db(
       `update public.customer_service_requests
           set package_id = $1, package_name_snapshot = $2,
               order_mode = 'PAKET_BORONGAN', updated_at = now()
         where id = $3`,
       [packageId, packageRow.package_name, targetRequestId],
     );
-    const packageItems = await query(
+    const packageItems = await db(
       `select item_type, service_category, item_title, is_required,
               sequence_no, required_documents, description
          from public.service_package_items
@@ -1984,7 +1958,7 @@ async function handleCustomerServiceRoutes(request, response, url, user, body = 
       [packageId],
     );
     for (const item of packageItems.rows) {
-      await query(
+      await db(
         `insert into public.customer_service_request_items (
            request_id, item_type, service_category, sequence_no, title,
            description, required_documents, is_required
@@ -2006,30 +1980,30 @@ async function handleCustomerServiceRoutes(request, response, url, user, body = 
         ],
       );
     }
-    sendJson(response, 200, { items: await getServiceRequestItems(targetRequestId) });
+    reply.json(200, { items: await getServiceRequestItems(targetRequestId, db) });
     return true;
   }
 
   if (pathMatch && pathMatch[2] === "submit" && request.method === "POST") {
-    const serviceRequest = await getOwnedServiceRequest(user, requestId);
+    const serviceRequest = await getOwnedServiceRequest(user, requestId, db);
     if (!serviceRequest) {
-      sendError(response, 404, "Service request tidak ditemukan.");
+      reply.error(404, "Service request tidak ditemukan.");
       return true;
     }
-    const items = await getServiceRequestItems(requestId);
+    const items = await getServiceRequestItems(requestId, db);
     if (!items.length) {
-      sendError(response, 400, "Tambahkan minimal satu item layanan.");
+      reply.error(400, "Tambahkan minimal satu item layanan.");
       return true;
     }
     if (serviceRequest.status === "submitted") {
-      sendJson(response, 200, { ok: true, requestNumber: serviceRequest.request_number, alreadyProcessed: true });
+      reply.json(200, { ok: true, requestNumber: serviceRequest.request_number, alreadyProcessed: true });
       return true;
     }
     if (!["draft", "revision_requested"].includes(serviceRequest.status)) {
-      sendError(response, 409, "Service request sudah dikirim.");
+      reply.error(409, "Service request sudah dikirim.");
       return true;
     }
-    const submitted = await query(
+    const submitted = await db(
       `update public.customer_service_requests
           set status = 'submitted', submitted_at = coalesce(submitted_at, now()), updated_at = now()
         where id = $1 and status in ('draft','revision_requested')
@@ -2037,30 +2011,30 @@ async function handleCustomerServiceRoutes(request, response, url, user, body = 
       [requestId],
     );
     if (!submitted.rows[0]) {
-      sendError(response, 409, "Status service request berubah. Muat ulang sebelum mencoba lagi.");
+      reply.error(409, "Status service request berubah. Muat ulang sebelum mencoba lagi.");
       return true;
     }
-    sendJson(response, 200, { ok: true, requestNumber: submitted.rows[0].request_number });
+    reply.json(200, { ok: true, requestNumber: submitted.rows[0].request_number });
     return true;
   }
 
   if (pathMatch && pathMatch[2] === "items" && request.method === "POST") {
-    const serviceRequest = await getOwnedServiceRequest(user, requestId);
+    const serviceRequest = await getOwnedServiceRequest(user, requestId, db);
     if (!serviceRequest) {
-      sendError(response, 404, "Service request tidak ditemukan.");
+      reply.error(404, "Service request tidak ditemukan.");
       return true;
     }
     if (!["draft", "revision_requested"].includes(serviceRequest.status)) {
-      sendError(response, 409, "Service request sudah tidak dapat diubah.");
+      reply.error(409, "Service request sudah tidak dapat diubah.");
       return true;
     }
     const itemType = String(body.itemType ?? "").trim();
     const title = String(body.title ?? "").trim();
     if (!itemType || !title) {
-      sendError(response, 400, "Jenis dan judul item wajib diisi.");
+      reply.error(400, "Jenis dan judul item wajib diisi.");
       return true;
     }
-    const result = await query(
+    const result = await db(
       `insert into public.customer_service_request_items (
          request_id, item_type, title, description, form_data,
          required_documents, is_required, sequence_no
@@ -2080,43 +2054,43 @@ async function handleCustomerServiceRoutes(request, response, url, user, body = 
         JSON.stringify(body.requiredDocuments ?? []),
       ],
     );
-    sendJson(response, 201, serviceItemResponse(result.rows[0]));
+    reply.json(201, serviceItemResponse(result.rows[0]));
     return true;
   }
 
   if (pathMatch && pathMatch[2] === "items" && pathMatch[3]) {
     const itemId = Number(pathMatch[3]);
-    const serviceRequest = await getOwnedServiceRequest(user, requestId);
+    const serviceRequest = await getOwnedServiceRequest(user, requestId, db);
     if (!serviceRequest) {
-      sendError(response, 404, "Service request tidak ditemukan.");
+      reply.error(404, "Service request tidak ditemukan.");
       return true;
     }
     if (!["draft", "revision_requested"].includes(serviceRequest.status)) {
-      sendError(response, 409, "Service request sudah tidak dapat diubah.");
+      reply.error(409, "Service request sudah tidak dapat diubah.");
       return true;
     }
     if (request.method === "DELETE") {
-      const deleted = await query(
+      const deleted = await db(
         `delete from public.customer_service_request_items
           where id = $1 and request_id = $2 and is_required = false
           returning id`,
         [itemId, requestId],
       );
       if (!deleted.rows[0]) {
-        sendError(response, 409, "Item wajib tidak dapat dihapus atau item layanan tidak ditemukan.");
+        reply.error(409, "Item wajib tidak dapat dihapus atau item layanan tidak ditemukan.");
         return true;
       }
-      sendEmpty(response, 204);
+      reply.empty(204);
       return true;
     }
     if (request.method === "PUT") {
       const itemType = String(body.itemType ?? "").trim();
       const title = String(body.title ?? "").trim();
       if (!itemType || !title) {
-        sendError(response, 400, "Jenis dan judul item wajib diisi.");
+        reply.error(400, "Jenis dan judul item wajib diisi.");
         return true;
       }
-      const result = await query(
+      const result = await db(
         `update public.customer_service_request_items
             set item_type = $1, title = $2, description = $3,
                 form_data = $4::jsonb, required_documents = $5::jsonb,
@@ -2136,10 +2110,10 @@ async function handleCustomerServiceRoutes(request, response, url, user, body = 
         ],
       );
       if (!result.rows[0]) {
-        sendError(response, 404, "Item layanan tidak ditemukan.");
+        reply.error(404, "Item layanan tidak ditemukan.");
         return true;
       }
-      sendJson(response, 200, serviceItemResponse(result.rows[0]));
+      reply.json(200, serviceItemResponse(result.rows[0]));
       return true;
     }
   }
@@ -2147,28 +2121,13 @@ async function handleCustomerServiceRoutes(request, response, url, user, body = 
   return false;
 }
 
-const publicQuoteAttempts = new Map();
-function allowPublicQuote(request) {
-  const now = Date.now();
-  const key = String(request.socket?.remoteAddress ?? "unknown");
-  const windowMs = 15 * 60 * 1000;
-  const recent = (publicQuoteAttempts.get(key) ?? []).filter((at) => now - at < windowMs);
-  if (recent.length >= 20) {
-    publicQuoteAttempts.set(key, recent);
-    return false;
-  }
-  recent.push(now);
-  publicQuoteAttempts.set(key, recent);
-  if (publicQuoteAttempts.size > 5000) {
-    for (const [candidate, attempts] of publicQuoteAttempts) {
-      if (!attempts.some((at) => now - at < windowMs)) publicQuoteAttempts.delete(candidate);
-    }
-  }
-  return true;
+const consumePortalRateLimit = createDistributedRateLimiter({ query });
+async function allowPublicQuote(request) {
+  return consumePortalRateLimit(`public-quote:ip:${trustedRateLimitPeer(request)}`, 20, 15 * 60 * 1000);
 }
 
 async function handlePublicCalculatorQuote(request, response, body = {}) {
-  if (!allowPublicQuote(request)) {
+  if (!await allowPublicQuote(request)) {
     sendError(response, 429, "Terlalu banyak permintaan quotation. Silakan coba lagi beberapa saat.");
     return;
   }
@@ -2468,11 +2427,7 @@ async function getOwnedLogisticOrder(user, orderNumber) {
     `select *
        from public.logistic_orders
       where order_number = $1
-        and (
-          portal_customer_id = $2
-          or lower(email) = lower($3)
-          or company_id = any($4::int[])
-        )
+        and ${tenantScopeSql({emails:["email"],customerParam:2,emailParam:3,companyParam:4})}
       limit 1`,
     [orderNumber, user.id, user.email, companyIds],
   );
@@ -2731,6 +2686,9 @@ async function handleCompanyPickupAddress(request, response, user) {
   });
 }
 
+const publicTrackingByOrder = (orderNumber) => consumePortalRateLimit(`public-tracking:order:${orderNumber}`, 15, 15 * 60 * 1000);
+const publicTrackingByPeer = (peer) => consumePortalRateLimit(`public-tracking:ip:${peer}`, 1000, 15 * 60 * 1000);
+
 async function handleLogisticCustomerRoutes(request, response, url, user, body = {}) {
   const orderNumberMatch = url.pathname.match(/^\/api\/logistic\/orders\/([^/]+)(?:\/(payment-proof|create-paylabs-link|quote-response))?$/);
   const trackMatch = url.pathname.match(/^\/api\/logistic\/orders\/track\/([^/]+)$/);
@@ -2872,6 +2830,7 @@ async function handleLogisticCustomerRoutes(request, response, url, user, body =
       sendError(response, 400, "Alasan revisi quotation wajib diisi.");
       return true;
     }
+    const companyIds = await getAccessibleCompanyIds(user);
     const updated = await query(
       `update public.logistic_orders
           set customer_quote_status=$1,
@@ -2885,9 +2844,17 @@ async function handleLogisticCustomerRoutes(request, response, url, user, body =
               end,
               updated_at=now()
         where id=$3
+          and customer_quote_status='pending_customer_approval'
+          and coalesce(final_selling_price,final_price,0)=$7
+          and approved_quote_id is not distinct from $8
+          and ${tenantScopeSql({emails:["email"],customerParam:4,emailParam:5,companyParam:6})}
         returning *`,
-      [approved ? "approved" : "revision_requested", note, row.id],
+      [approved ? "approved" : "revision_requested", note, row.id, user.id, user.email, companyIds, row.final_selling_price ?? row.final_price ?? 0, row.approved_quote_id ?? null],
     );
+    if (!updated.rowCount) {
+      sendError(response, 409, "Quotation atau hak akses berubah. Muat ulang sebelum merespons.");
+      return true;
+    }
     await query(
       `insert into public.portal_customer_notifications
          (portal_customer_id,event_key,type,title,message,payload,is_read,created_at)
@@ -2911,42 +2878,55 @@ async function handleLogisticCustomerRoutes(request, response, url, user, body =
 
   if (request.method === "PATCH" && orderNumberMatch?.[2] === "payment-proof") {
     const orderNumber = decodeURIComponent(orderNumberMatch[1]);
-    const row = await getOwnedLogisticOrder(user, orderNumber);
-    if (!row) {
-      sendError(response, 404, "Order logistik tidak ditemukan.");
-      return true;
-    }
-    if (row.customer_quote_status !== "approved") {
-      sendError(response, 409, "Quotation harus disetujui sebelum mengunggah bukti pembayaran.");
-      return true;
-    }
-    if (row.payment_status === "paid") {
-      sendError(response, 409, "Order ini sudah lunas.");
-      return true;
-    }
-    await query(
-      `update public.mkt_gateway_payments
-          set status='expired'::payment_status,updated_at=now()
-        where ref_kind='logistic'::payment_ref_kind
-          and ref_id=$1
-          and provider='paylabs'::payment_provider
-          and status='pending'::payment_status`,
-      [row.id],
-    );
+    const initial = await getOwnedLogisticOrder(user, orderNumber);
+    if (!initial) { sendError(response, 404, "Order logistik tidak ditemukan."); return true; }
     const proofUrl = String(body.proofUrl ?? "").trim();
-    const expectedProofPrefix = `customers/${Number(user.id)}/`;
-    if (!proofUrl || !proofUrl.startsWith(expectedProofPrefix)) {
-      sendError(response, 400, "Object path bukti pembayaran tidak valid.");
-      return true;
+    const client = await pool.connect();
+    let saved;
+    try {
+      const db = client.query.bind(client);
+      await db("begin");
+      // Match the Paylabs reservation lock; do not expire a gateway payment locally.
+      await db("select pg_advisory_xact_lock($1,$2)", [481519, Number(initial.id)]);
+      const companyIds = await getAccessibleCompanyIds(user, db, true);
+      const row = (await db(
+        `select * from public.logistic_orders where id=$1 and
+           ${tenantScopeSql({emails:["email"],customerParam:2,emailParam:3,companyParam:4})}
+         for update`, [initial.id, user.id, user.email, companyIds],
+      )).rows[0];
+      const reject = (statusCode, message) => { throw Object.assign(new Error(message), {statusCode}); };
+      if (!row) reject(404, "Order logistik tidak ditemukan.");
+      if (row.customer_quote_status !== "approved") reject(409, "Quotation harus disetujui sebelum mengunggah bukti pembayaran.");
+      if (row.payment_status === "paid" || row.payment_status === "proof_submitted") reject(409, "Pembayaran sudah diterima atau menunggu verifikasi.");
+      const expectedScope = row.company_id == null ? "unassigned" : `company-${Number(row.company_id)}`;
+      const parts = proofUrl.split("/");
+      if (Number(row.portal_customer_id) !== Number(user.id) ||
+          !validCustomerDocumentPath(proofUrl, {customerId:Number(user.id), companyIds}) ||
+          parts.length !== 6 || parts[2] !== expectedScope || parts[4] !== "order-documents") {
+        reject(400, "Object path bukti pembayaran tidak valid.");
+      }
+      const pending = await db(
+        `select 1 from public.mkt_gateway_payments
+          where ref_kind='logistic'::payment_ref_kind and ref_id=$1
+            and provider='paylabs'::payment_provider
+            and status in ('pending'::payment_status,'paid'::payment_status)
+          limit 1`, [row.id],
+      );
+      if (pending.rowCount) reject(409, "Pembayaran gateway memerlukan rekonsiliasi sebelum transfer manual.");
+      saved = (await db(
+        `update public.logistic_orders
+            set payment_proof_url=$1,payment_status='proof_submitted',updated_at=now()
+          where id=$2 returning *`, [proofUrl, row.id],
+      )).rows[0];
+      if (!saved) reject(409,"Order berubah. Muat ulang sebelum mencoba kembali.");
+      await db("commit");
+    } catch (error) {
+      await client.query("rollback").catch(() => {});
+      throw error;
+    } finally {
+      client.release();
     }
-    const updated = await query(
-      `update public.logistic_orders
-          set payment_proof_url = $1, payment_status = 'proof_submitted', updated_at = now()
-        where id = $2
-        returning *`,
-      [proofUrl, row.id],
-    );
-    sendJson(response, 200, await logisticOrderResponse(updated.rows[0], await getLogisticItems(row.id)));
+    sendJson(response, 200, await logisticOrderResponse(saved, await getLogisticItems(saved.id)));
     return true;
   }
 
@@ -2982,6 +2962,25 @@ async function handleLogisticCustomerRoutes(request, response, url, user, body =
     const orderNumber = decodeURIComponent(trackMatch[1]);
     const providedPhone = String(url.searchParams.get("phone") ?? "").replace(/\D/g, "");
     const sessionRow = user ? await getOwnedLogisticOrder(user, orderNumber) : null;
+    if (!sessionRow) {
+      if (!providedPhone) {
+        sendJson(response, 403, {
+          message: "Verifikasi empat digit terakhir nomor telepon diperlukan.",
+          requiresPhoneVerification: true,
+        });
+        return true;
+      }
+      if (!/^\d{4}$/.test(providedPhone)) {
+        sendError(response, 400, "Masukkan empat digit terakhir nomor telepon.");
+        return true;
+      }
+      // Do not rely solely on caller-provided forwarded IP headers for a public verifier.
+      if (!await publicTrackingByPeer(trustedRateLimitPeer(request)) ||
+          !await publicTrackingByOrder(orderNumber)) {
+        sendError(response, 429, "Terlalu banyak percobaan pelacakan. Coba lagi nanti.");
+        return true;
+      }
+    }
     const result = sessionRow
       ? { rows: [sessionRow] }
       : await query(
@@ -3804,10 +3803,27 @@ async function route(request, response) {
     sendEmpty(response, 204, {
       Allow: "GET,POST,PUT,PATCH,DELETE,OPTIONS",
       "Access-Control-Allow-Credentials": "true",
-      "Access-Control-Allow-Headers": "Content-Type, Authorization",
+      "Access-Control-Allow-Headers": "Content-Type, Authorization, Idempotency-Key",
       "Access-Control-Allow-Methods": "GET,POST,PUT,PATCH,DELETE,OPTIONS",
       ...corsHeaders(request),
     });
+    return;
+  }
+
+  const legacyLink = matchLegacyPublicLink(pathname);
+  if (legacyLink) {
+    const admitted = await consumePortalRateLimit(`legacy-${legacyLink.family}:ip:${trustedRateLimitPeer(request)}`, 60, 15 * 60 * 1000);
+    if (!admitted) {
+      sendJson(response, 429, { error: "Terlalu banyak percobaan. Silakan coba lagi nanti." });
+      return;
+    }
+    const handler = legacyLink.family === "purchase-mini" ? handleLegacyPurchaseMini : legacyLink.family === "customer-data" ? handleLegacyCustomerData : handleLegacyPublicLink;
+    const outcome = await handler({
+      pool, ...legacyLink, method: request.method,
+      body: request.method === "POST" ? await readJson(request) : undefined,
+      configuredOrigin: process.env.CUSTOMER_PORTAL_PUBLIC_URL,
+    });
+    sendJson(response, outcome.status, outcome.value, { "Referrer-Policy": "no-referrer" });
     return;
   }
 
@@ -4488,7 +4504,7 @@ async function route(request, response) {
       : isPublicTracking || isPublicFreight
         ? null
         : await requireUser(request, response);
-    if (!isPublicTracking && !isPublicFreight && !user) return;
+    if (response.writableEnded || (!isPublicTracking && !isPublicFreight && !user)) return;
 
     const isOceanVendorFormPost =
       request.method === "POST"
@@ -4518,7 +4534,7 @@ async function route(request, response) {
     const user = isPublicTrack
       ? (getSession(request) ? await requireUser(request, response) : null)
       : await requireUser(request, response);
-    if (!isPublicTrack && !user) return;
+    if (response.writableEnded || (!isPublicTrack && !user)) return;
     const body = ["POST", "PUT", "PATCH"].includes(request.method ?? "")
       ? await readJson(request)
       : {};
@@ -4580,11 +4596,7 @@ async function route(request, response) {
            from public.customer_service_request_documents d
            join public.customer_service_requests r on r.id=d.request_id
           where d.file_url is not null
-            and (
-              r.portal_customer_id=$1
-              or r.customer_id=$1
-              or r.company_id=any($2::int[])
-            )
+            and ${tenantScopeSql({alias:"r",legacyOwner:"customer_id",companyParam:2})}
           order by d.created_at desc
           limit 100`,
         [user.id, companyIds],
@@ -4593,11 +4605,7 @@ async function route(request, response) {
         `select id,order_number,payment_proof_url,payment_status,created_at
            from public.logistic_orders
           where payment_proof_url is not null
-            and (
-              portal_customer_id=$1
-              or company_id=any($2::int[])
-              or lower(email)=lower($3)
-            )
+            and ${tenantScopeSql({emails:["email"],companyParam:2,emailParam:3})}
           order by created_at desc
           limit 100`,
         [user.id, companyIds, user.email],
@@ -4607,11 +4615,7 @@ async function route(request, response) {
            from public.trucking_booking_stops s
            join public.trucking_booking_requests b on b.id=s.booking_id
           where s.pod_path is not null
-            and (
-              b.portal_customer_id=$1
-              or b.customer_id=$1
-              or b.company_id=any($2::int[])
-            )
+            and ${tenantScopeSql({alias:"b",legacyOwner:"customer_id",companyParam:2})}
           order by s.created_at desc
           limit 100`,
         [user.id, companyIds],
@@ -4621,11 +4625,7 @@ async function route(request, response) {
            from public.trucking_payments p
            join public.trucking_booking_requests b on b.id=p.booking_id
           where p.proof_path is not null
-            and (
-              b.portal_customer_id=$1
-              or b.customer_id=$1
-              or b.company_id=any($2::int[])
-            )
+            and ${tenantScopeSql({alias:"b",legacyOwner:"customer_id",companyParam:2})}
           order by p.created_at desc
           limit 100`,
         [user.id, companyIds],
@@ -4633,7 +4633,8 @@ async function route(request, response) {
     ]);
 
     const sign = async (path) => {
-      if (!path) return null;
+      // A row being visible does not grant access to an arbitrary object key.
+      if (!validCustomerDocumentPath(path, { customerId: Number(user.id), companyIds, allowCompanyShared: true })) return null;
       return signedDocumentUrl(path).catch(() => null);
     };
 

@@ -72,6 +72,10 @@ function AlreadySubmittedState({ rating }: { rating?: number | null }) {
 
 export default function CustomerFeedbackPage() {
   const { token } = useParams<{ token: string }>();
+  return <CustomerFeedbackPageContent key={token ?? ""} token={token} />;
+}
+
+function CustomerFeedbackPageContent({ token }: { token?: string }) {
   const { t } = useLanguage();
   const [data, setData] = useState<FeedbackData | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -94,10 +98,11 @@ export default function CustomerFeedbackPage() {
 
   useEffect(() => {
     if (!token) { setError(t("feedback.tokenMissing", "Token tidak ditemukan")); setLoading(false); return; }
-    fetch(`/api/customer-feedback/${token}`)
+    fetch(`/api/customer-feedback/${encodeURIComponent(token ?? "")}`)
       .then(async r => {
         const d = await r.json() as FeedbackData & { error?: string };
         if (!r.ok) throw new Error(d.error ?? t("feedback.loadError", "Terjadi kesalahan"));
+        if (d.token !== token || !["pending", "submitted"].includes(d.status)) throw new Error("Identitas atau status formulir tidak sesuai.");
         setData(d);
       })
       .catch((e: Error) => setError(e.message))
@@ -105,17 +110,19 @@ export default function CustomerFeedbackPage() {
   }, [token]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const handleSubmit = async () => {
+    if (!token || !data || data.token !== token || data.status !== "pending" || submitting || submitted) return;
     if (rating === 0) { setSubmitError(t("feedback.ratingRequired", "Pilih rating terlebih dahulu")); return; }
     setSubmitting(true);
     setSubmitError(null);
     try {
-      const res = await fetch(`/api/customer-feedback/${token}`, {
+      const res = await fetch(`/api/customer-feedback/${encodeURIComponent(token ?? "")}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ rating, feedback: feedback.trim() || null }),
       });
       const d = await res.json() as { success?: boolean; error?: string };
       if (!res.ok) throw new Error(d.error ?? t("feedback.submitError", "Gagal mengirim"));
+      if (d.success !== true) throw new Error("Konfirmasi penyimpanan tidak diterima.");
       setSubmitted(true);
     } catch (e: unknown) {
       setSubmitError((e as Error).message);

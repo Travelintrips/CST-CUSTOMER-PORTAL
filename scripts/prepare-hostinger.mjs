@@ -30,20 +30,6 @@ async function assertDirectory(dir, label) {
 await assertDirectory(publicDir, "Customer Portal frontend build");
 await assertDirectory(serverSource, "Customer Portal server source");
 
-let releaseId = process.env.PORTAL_RELEASE_ID || process.env.GITHUB_SHA || "";
-if (!releaseId) {
-  try {
-    releaseId = execFileSync("git", ["rev-parse", "HEAD"], {
-      cwd: repoRoot,
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-    }).trim();
-  } catch {
-    releaseId = "";
-  }
-}
-releaseId ||= "unknown";
-
 // Record build provenance independently of the legacy configured release marker.
 let gitHead = "";
 let checkoutState = "git-unavailable";
@@ -73,6 +59,7 @@ const provenance = resolveBuildProvenance({
   ciSha: process.env.GITHUB_SHA,
   configuredRelease: process.env.PORTAL_RELEASE_ID,
 });
+const releaseId = provenance.artifactReleaseId ?? "unknown";
 await rm(serverOutput, { recursive: true, force: true });
 await cp(serverSource, serverOutput, { recursive: true });
 
@@ -86,9 +73,9 @@ process.env.NODE_ENV ||= "production";
 process.env.APP_ENV ||= "production";
 process.env.CUSTOMER_PORTAL_PUBLIC_DIR ||=
   path.join(runtimeDir, "public");
-process.env.PORTAL_RELEASE_ID ||= ${JSON.stringify(releaseId)};
-
 await loadSecrets(process.env);
+// The deployed artifact, not Hostinger configuration or Secret Manager, owns its identity.
+process.env.PORTAL_RELEASE_ID = ${JSON.stringify(releaseId)};
 await import("./server/index.mjs");
 `;
 

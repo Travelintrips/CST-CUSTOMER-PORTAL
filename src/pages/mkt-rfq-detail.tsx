@@ -43,6 +43,8 @@ interface RfqDetail {
 
 interface Quotation {
   id: number;
+  rfqId: number;
+  status: string;
   quotationNumber: string | null;
   paymentTerms: string | null;
   incoterm: string | null;
@@ -139,7 +141,7 @@ export default function MktRfqDetailPage() {
 
   // ── Data fetching ──────────────────────────────────────────────────────────
 
-  const { data: rfqData, isLoading: rfqLoading, isError: rfqError } = useQuery<{ ok: boolean; data: RfqDetail }>({
+  const { data: rfqData, isLoading: rfqLoading, isError: rfqError, isFetching: rfqFetching } = useQuery<{ ok: boolean; data: RfqDetail }>({
     queryKey: ["mkt-rfq-detail", rfqIdNum],
     queryFn: async () => {
       const res = await fetch(`/api/mkt/portal/rfqs/${rfqIdNum}`, {
@@ -157,7 +159,7 @@ export default function MktRfqDetailPage() {
   const isAwarded = rfq?.status === "awarded";
   const isCancelled = rfq?.status === "cancelled" || rfq?.status === "expired";
 
-  const { data: quotationData, isLoading: quotationLoading } = useQuery<{ ok: boolean; data: Quotation }>({
+  const { data: quotationData, isLoading: quotationLoading, isError: quotationError, isFetching: quotationFetching, refetch: refetchQuotation } = useQuery<{ ok: boolean; data: Quotation }>({
     queryKey: ["mkt-rfq-quotation", rfqIdNum],
     queryFn: async () => {
       const res = await fetch(`/api/mkt/portal/rfqs/${rfqIdNum}/quotation`, {
@@ -183,13 +185,32 @@ export default function MktRfqDetailPage() {
     retry: false,
   });
 
+  const candidate = quotationData?.data;
+  const expectedQuoteId = rfq?.proposed_quote_id;
+  const quoteMatchesRfq = !!candidate && candidate.rfqId === rfqIdNum &&
+    rfq?.id === rfqIdNum && (isAwarded || candidate.id === expectedQuoteId);
+  const quoteAmountsValid = quoteMatchesRfq && Array.isArray(candidate.lines) && candidate.lines.length > 0 &&
+    candidate.lines.every(line => {
+      const qty = Number(line.offeredQty), price = Number(line.dealUnitPrice), subtotal = Number(line.dealSubtotal);
+      return line.currency === "IDR" && [qty, price, subtotal].every(Number.isFinite) &&
+        qty > 0 && price > 0 && subtotal > 0 && Math.abs(qty * price - subtotal) <= 0.00501;
+    }) && Number.isFinite(candidate.grandTotal) && candidate.grandTotal > 0 &&
+    Math.abs(candidate.lines.reduce((sum, line) => sum + Number(line.dealSubtotal), 0) - candidate.grandTotal) <= 0.00501;
+  const quotation = !quotationError && quoteAmountsValid ? candidate : undefined;
+  const decisionReady = authed && isCustomerReview && !rfqError && !rfqFetching &&
+    !quotationFetching && !!quotation && ["submitted", "selected"].includes(quotation.status) &&
+    !!quotation.paymentTerms?.trim();
+
   // ── Mutations ──────────────────────────────────────────────────────────────
 
   const approveMutation = useMutation({
     mutationFn: async () => {
+      if (!decisionReady || !quotation) throw new Error("Quotation belum terverifikasi. Muat ulang sebelum menyetujui.");
       const res = await fetch(`/api/mkt/portal/rfqs/${rfqIdNum}/customer-approve`, {
         method: "POST",
         credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ expectedQuoteId: quotation.id }),
       });
       if (!res.ok) {
         const d = await res.json() as { error?: string };
@@ -197,22 +218,25 @@ export default function MktRfqDetailPage() {
       }
       return res.json() as Promise<{ ok: boolean; data: { poId: number; poNumber: string; vendorName: string } }>;
     },
-    onSuccess: (result) => {
+    onSuccess: async (result) => {
       toast.success(`PO ${result.data.poNumber} berhasil dibuat!`);
-      void qc.invalidateQueries({ queryKey: ["mkt-rfq-detail", rfqIdNum] });
-      void qc.invalidateQueries({ queryKey: ["mkt-rfq-po", rfqIdNum] });
-      void qc.invalidateQueries({ queryKey: ["mkt-my-rfqs"] });
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ["mkt-rfq-detail", rfqIdNum] }),
+        qc.invalidateQueries({ queryKey: ["mkt-rfq-po", rfqIdNum] }),
+        qc.invalidateQueries({ queryKey: ["mkt-my-rfqs"] }),
+      ]);
     },
     onError: (e: Error) => toast.error(e.message),
   });
 
   const rejectMutation = useMutation({
     mutationFn: async () => {
+      if (!decisionReady || !quotation) throw new Error("Quotation belum terverifikasi. Muat ulang sebelum menolak.");
       const res = await fetch(`/api/mkt/portal/rfqs/${rfqIdNum}/customer-reject`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         credentials: "include",
-        body: JSON.stringify({ reason: rejectReason.trim() || "Ditolak oleh buyer" }),
+        body: JSON.stringify({ reason: rejectReason.trim() || "Ditolak oleh buyer", expectedQuoteId: quotation.id }),
       });
       if (!res.ok) {
         const d = await res.json() as { error?: string };
@@ -275,7 +299,6 @@ export default function MktRfqDetailPage() {
   }
 
   const statusConfig = STATUS_LABELS[rfq.status] ?? { label: rfq.status, color: "bg-gray-100 text-gray-700" };
-  const quotation = quotationData?.data;
   const po = poData?.data;
 
   return (
@@ -333,12 +356,15 @@ export default function MktRfqDetailPage() {
                 </div>
               </div>
 
+              {!decisionReady && (
+                <p role="status" className="text-sm text-orange-800">Quotation belum terverifikasi; persetujuan dan penolakan dikunci.</p>
+              )}
               {!showRejectForm ? (
                 <div className="flex gap-2">
                   <Button
                     className="flex-1 bg-green-600 hover:bg-green-700"
                     onClick={() => approveMutation.mutate()}
-                    disabled={approveMutation.isPending || rejectMutation.isPending}
+                    disabled={!decisionReady || approveMutation.isPending || rejectMutation.isPending}
                   >
                     <ThumbsUp className="w-4 h-4 mr-1.5" />
                     {approveMutation.isPending ? "Memproses…" : "Setujui & Buat PO"}
@@ -347,7 +373,7 @@ export default function MktRfqDetailPage() {
                     variant="outline"
                     className="flex-1 border-red-300 text-red-700 hover:bg-red-50"
                     onClick={() => setShowRejectForm(true)}
-                    disabled={approveMutation.isPending || rejectMutation.isPending}
+                    disabled={!decisionReady || approveMutation.isPending || rejectMutation.isPending}
                   >
                     <ThumbsDown className="w-4 h-4 mr-1.5" />
                     Tolak
@@ -376,7 +402,7 @@ export default function MktRfqDetailPage() {
                       size="sm"
                       className="bg-red-600 hover:bg-red-700"
                       onClick={() => rejectMutation.mutate()}
-                      disabled={rejectMutation.isPending}
+                      disabled={!decisionReady || rejectMutation.isPending}
                     >
                       {rejectMutation.isPending ? "Memproses…" : "Konfirmasi Tolak"}
                     </Button>
@@ -521,7 +547,10 @@ export default function MktRfqDetailPage() {
               )}
 
               {!quotationLoading && !quotation && (
-                <p className="text-muted-foreground text-sm">{t("common.error", "Quotation details unavailable.")}</p>
+                <div role="alert" className="space-y-2 text-sm text-red-700">
+                  <p>Rincian quotation tidak tersedia atau tidak sesuai.</p>
+                  <Button size="sm" variant="outline" onClick={() => void refetchQuotation()}>Coba lagi</Button>
+                </div>
               )}
             </CardContent>
           </Card>

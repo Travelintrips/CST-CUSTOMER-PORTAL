@@ -28,6 +28,7 @@ describe("marketplace audit hardening contract", () => {
     // The single-leader guard uses an idle notification rather than the old
     // `skipped` log phrase; workers must only start after leadership is held.
     expect(server).toContain("WhatsApp worker idle");
+    expect(server).toContain("reason: result.skipped");
     expect(server).toContain("WhatsApp worker cycle");
     expect(server).toContain("startBackgroundLeadership({");
     expect(server).toContain("onAcquired: async () => startBackgroundJobs()");
