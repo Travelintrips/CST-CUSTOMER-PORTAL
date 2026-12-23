@@ -328,14 +328,19 @@ async function loadInvoice(id, user, { db = query, admin = false, forUpdate = fa
 
 async function listInvoices(user, { admin = false } = {}) {
   if (admin) {
-    const result = await query(
-      `select ${INVOICE_COLUMNS}
-         from public.sales_documents
-        where invoice_status in ('to_invoice', 'invoiced')
-        order by created_at desc
-        limit 500`,
-    );
-    return (await attachCreditNotes(query,result.rows)).map(mapInvoice);
+    return withTransaction(async (db) => {
+      const companies = await authorizedAdminPaymentCompanies(db,user);
+      const result = await db(
+        `select ${INVOICE_COLUMNS}
+           from public.sales_documents
+          where invoice_status in ('to_invoice', 'invoiced')
+            and company_id=any($1::int[])
+          order by created_at desc
+          limit 500`,
+        [companies],
+      );
+      return (await attachCreditNotes(db,result.rows)).map(mapInvoice);
+    });
   }
 
   const companyIds = await accessibleCompanyIds(user);
@@ -449,6 +454,7 @@ async function paymentProofForInvoice(row) {
 
 export async function handleCustomerInvoices({ request, response, user, sendJson, sendError, invoiceId = null }) {
   try {
+    if (user?.role !== "customer") fail(403,"Akses billing pelanggan diperlukan.");
     if (request.method === "GET" && invoiceId == null) {
       sendJson(response, 200, await listInvoices(user));
       return;
@@ -894,19 +900,35 @@ export async function issuedInvoiceEvent(db,invoice,replay){
 
 export async function handleAdminInvoices({ request, response, user, sendJson, sendError, invoiceId = null, postSalesInvoiceWithClient = null, verifySignedBizPortalProof = null }) {
   if (request.method === "GET" && invoiceId == null) {
+    const items = await listInvoices(user, { admin: true });
     sendJson(response, 200, {
-      items: await listInvoices(user, { admin: true }),
-      automaticInvoiceIds: isAutomaticInvoiceDevEnabled() ? [108] : [],
+      items,
+      automaticInvoiceIds: isAutomaticInvoiceDevEnabled() && items.some(item => item.id === 108 && item.companyId === 1) ? [108] : [],
     });
     return;
   }
   if (request.method === "GET" && invoiceId != null) {
-    const row = await loadInvoice(invoiceId, user, { admin: true });
+    const detail = await withTransaction(async (db) => {
+      const companies = await authorizedAdminPaymentCompanies(db,user);
+      const result = await db(
+        `select ${INVOICE_COLUMNS} from public.sales_documents
+          where id=$1 and company_id=any($2::int[])
+            and invoice_status in ('to_invoice','invoiced') for share`,
+        [integer(invoiceId,"Invoice"),companies],
+      );
+      if (!result.rows[0]) fail(404,"Invoice tidak ditemukan.");
+      const [row] = await attachCreditNotes(db,result.rows);
+      return {
+        row,
+        payments: await paymentsForInvoice(row.id,row.company_id,db),
+        lines: await linesForInvoice(row.id,db),
+      };
+    });
     sendJson(response, 200, {
-      ...mapInvoice(row),
-      paymentProof: await paymentProofForInvoice(row),
-      payments: await paymentsForInvoice(row.id, row.company_id),
-      lines: await linesForInvoice(row.id),
+      ...mapInvoice(detail.row),
+      paymentProof: await paymentProofForInvoice(detail.row),
+      payments: detail.payments,
+      lines: detail.lines,
     });
     return;
   }
@@ -1501,6 +1523,7 @@ export async function handleAdminPayments({ request, response, user, sendJson, s
 }
 
 export async function handleCustomerPayments({ request, response, user, sendJson, sendError }) {
+  if (user?.role !== "customer") fail(403,"Akses billing pelanggan diperlukan.");
   if (request.method !== "GET") {
     sendError(response, 405, "Method tidak didukung.");
     return;

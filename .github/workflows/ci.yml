@@ -50,6 +50,8 @@ jobs:
         run: bash scripts/tests/dev-vendor-wa-status-poller-pg16.sh
       - name: Internal vendor PO acceptance PostgreSQL 16 transaction/race regression (network isolated)
         run: bash scripts/tests/dev-internal-vendor-po-pg16.sh
+      - name: CP054 authenticated finance role HTTP regression (network none)
+        run: bash scripts/tests/cp054-finance-role-http.sh
       - run: pnpm typecheck
       - run: pnpm build
       - name: Hostinger bundle contract
