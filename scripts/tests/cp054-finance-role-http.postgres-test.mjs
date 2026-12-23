@@ -45,7 +45,7 @@ try {
  CREATE TABLE ocean_freight_orders(portal_customer_id int,customer_id int,company_id int,customer_email text,status text,tracking_status text);
  CREATE TABLE company_settings(id int,company_id text,company_name text,company_phone text,company_address text,company_email text,logo_url text,updated_at timestamptz);
  CREATE TABLE portal_content(key text,value text,locale text);
- CREATE TABLE portal_customer_notifications(id int,event_key text,type text,title text,message text,payload jsonb,is_read boolean,created_at timestamptz,portal_customer_id int);
+ CREATE TABLE portal_customer_notifications(id int,event_key text,type text,title text,message text,payload jsonb,is_read boolean,created_at timestamptz,portal_customer_id int,read_at timestamptz);
  CREATE TABLE vendor_catalog_items(id int primary key,vendor_id int,name text,created_at timestamptz default now(),media_assets jsonb,is_active boolean,is_published boolean,status text);
  CREATE TABLE vendor_notifications(id int,type text,title text,message text,payload jsonb,is_read boolean,created_at timestamptz,read_at timestamptz,vendor_id int);
  CREATE TABLE sales_documents(id int primary key,doc_number text,kind text,status text,invoice_status text,payment_status text,amount_paid numeric,customer_id int,customer_name text,total_amount numeric,grand_total numeric,company_id int,due_date date,invoice_number text,invoice_date date,created_at timestamptz default now(),updated_at timestamptz default now(),notes text,proof_url text,payment_proof_token text,proof_uploaded_at timestamptz,proof_remarks text);
@@ -120,7 +120,59 @@ try {
   assert.equal(r.status,200,"password auth "+email);assert.ok(r.cookie);return r.cookie;
  };
  const customer=await login("a@example.invalid"), other=await login("b@example.invalid"), vendor=await login("v@example.invalid"), finance=await login("dev-admin@dev.local"), unassigned=await login("unassigned@example.invalid"), owner=await login("owner@example.invalid");
- if(process.env.CP055_SERVICE_ONLY==="1"){
+ if(process.env.CP056_ADJUSTMENT_ONLY==="1"){
+   const customerPaths=["/api/portal/me/invoices","/api/portal/me/invoices/101","/api/portal/me/payments"];
+   const financePaths=["/api/portal/admin/invoices","/api/portal/admin/invoices/101","/api/portal/admin/payments"];
+   const expect=async(path,cookie,status)=>{const r=await call(path,{cookie});assert.equal(r.status,status,path+" "+JSON.stringify(r.body));return r.body};
+   await db.query(`CREATE TABLE customer_portal_payment_refunds(payment_id int,company_id int,sales_document_id int,amount numeric,journal_entry_id int);
+     CREATE TABLE customer_portal_credit_notes(sales_document_id int,company_id int,amount numeric,journal_entry_id int);
+     INSERT INTO customer_portal_payment_refunds VALUES(1,1,101,10,903);
+     INSERT INTO customer_portal_credit_notes VALUES(101,1,15,904);
+     INSERT INTO accounting_entries VALUES(903,1,'customer_payment_refund',1,'posted',10,10),(904,1,'customer_credit_note',101,'posted',15,15);
+     UPDATE sales_documents SET amount_paid=20 WHERE id=101;
+     UPDATE ar_subledger SET paid_amount=20,outstanding_amount=65 WHERE invoice_id=101;`);
+   const adjustmentSnapshot=async()=>({finance:await snapshot(),adjustments:(await db.query(`select jsonb_build_object(
+     'refunds',(select jsonb_agg(to_jsonb(r) order by journal_entry_id) from customer_portal_payment_refunds r),
+     'credits',(select jsonb_agg(to_jsonb(c) order by journal_entry_id) from customer_portal_credit_notes c)) data`)).rows[0].data});
+   const clean=await adjustmentSnapshot();
+   if(process.env.CP054_BROWSER_ONLY==="1"){
+     const {verifyAdjustmentBrowser}=await import("./cp056-adjustment-browser.mjs");
+     await verifyAdjustmentBrowser({base,customer,finance:owner,db});
+     assert.deepEqual(await adjustmentSnapshot(),clean);
+   } else {
+   for(const [paths,cookie] of [[customerPaths,customer],[financePaths,finance],[financePaths,owner]]){
+     const detail=await expect(paths[1],cookie,200);
+     assert.deepEqual([detail.creditNoteAmount,detail.amountPaid,detail.outstanding,detail.payments[0].refundedAmount],[15,20,65,10]);
+     assert.equal(detail.payments[0].refundStatus,"partially_refunded");
+     await expect(paths[0],cookie,200); await expect(paths[2],cookie,200);
+   }
+   const rejected=async(paths,sql,restore,otherStatus=200)=>{
+     await db.query(sql);
+     const malformed=await adjustmentSnapshot();
+     for(const [all,cookie] of [[customerPaths,customer],[financePaths,finance],[financePaths,owner]])
+       for(const i of paths)await expect(all[i],cookie,409);
+     // Unaffected company still sees its own invoice.
+     await expect("/api/portal/me/invoices/102",other,otherStatus);
+     assert.deepEqual(await adjustmentSnapshot(),malformed,"read requests must not repair/mutate financial rows");
+     await db.query(restore);
+     assert.deepEqual(await adjustmentSnapshot(),clean);
+   };
+   await rejected([0,1,2],"UPDATE customer_portal_payment_refunds SET company_id=3","UPDATE customer_portal_payment_refunds SET company_id=1");
+   await rejected([0,1,2],"UPDATE customer_portal_payment_refunds SET amount=31","UPDATE customer_portal_payment_refunds SET amount=10");
+   await rejected([0,1,2],"INSERT INTO customer_portal_payment_refunds VALUES(1,1,101,-10,905)","DELETE FROM customer_portal_payment_refunds WHERE journal_entry_id=905");
+   await rejected([0,1,2],"UPDATE customer_portal_payment_refunds SET journal_entry_id=NULL","UPDATE customer_portal_payment_refunds SET journal_entry_id=903");
+   await rejected([0,1,2],"UPDATE customer_portal_payment_refunds SET sales_document_id=102","UPDATE customer_portal_payment_refunds SET sales_document_id=101",409);
+   await rejected([0,1,2],"UPDATE customer_portal_payment_refunds SET amount=10.001","UPDATE customer_portal_payment_refunds SET amount=10");
+   await rejected([0,1,2],"UPDATE payments SET status='pending' WHERE id=1","UPDATE payments SET status='paid' WHERE id=1");
+   await rejected([0,1],"INSERT INTO customer_portal_payment_refunds VALUES(999,1,101,5,905)","DELETE FROM customer_portal_payment_refunds WHERE journal_entry_id=905");
+   await rejected([0,1],"UPDATE customer_portal_credit_notes SET journal_entry_id=NULL","UPDATE customer_portal_credit_notes SET journal_entry_id=904");
+   await rejected([0,1],"INSERT INTO customer_portal_credit_notes VALUES(101,1,-15,905)","DELETE FROM customer_portal_credit_notes WHERE journal_entry_id=905");
+   await rejected([0,1],"UPDATE sales_documents SET amount_paid=30 WHERE id=101","UPDATE sales_documents SET amount_paid=20 WHERE id=101");
+   for(const [paths,cookie] of [[customerPaths,customer],[financePaths,finance],[financePaths,owner]])for(const path of paths)await expect(path,cookie,200);
+   assert.deepEqual(await adjustmentSnapshot(),clean);
+   console.log("CP056_ADJUSTMENT_READ_INVALID_EVIDENCE_RECOVERY_PASS");
+   }
+ } else if(process.env.CP055_SERVICE_ONLY==="1"){
    const root="/api/portal/admin/service-operations";
    const get=async(path,cookie=finance)=>call(root+path,{cookie});
    const initial=await get(""); assert.equal(initial.status,200); assert.ok(initial.body.total>=1);

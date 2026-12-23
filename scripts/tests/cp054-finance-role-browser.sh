@@ -39,6 +39,6 @@ test "$ready" = 1
 docker run --pull never --rm --network "container:$db_id" --entrypoint node -w /qa \
   -v "$repo:/qa:ro" -v "$deps:/qa/node_modules:ro" -v "$assets:/qa-assets:ro" -v "$evidence:/qa-evidence" \
   -e CP054_ISOLATED=1 -e APP_ENV=test -e NODE_ENV=test -e CP054_BROWSER_ONLY=1 \
-  -e CP054_BROWSER_ROLE_FILTER="${CP054_BROWSER_ROLE_FILTER:-}" \
+  -e CP056_ADJUSTMENT_ONLY="${CP056_ADJUSTMENT_ONLY:-0}" -e CP054_BROWSER_ROLE_FILTER="${CP054_BROWSER_ROLE_FILTER:-}" \
   -e SUPABASE_DATABASE_URL_DEV=postgresql://cp054_fixture:cp054-fixture-only@127.0.0.1:5432/cp054_fixture \
   "$browser_image" scripts/tests/cp054-finance-role-http.postgres-test.mjs

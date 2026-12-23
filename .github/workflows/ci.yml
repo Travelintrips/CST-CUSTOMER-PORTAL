@@ -54,6 +54,8 @@ jobs:
         run: bash scripts/tests/cp054-finance-role-http.sh
       - name: CP055 service source availability HTTP regression (network none)
         run: CP055_SERVICE_ONLY=1 bash scripts/tests/cp054-finance-role-http.sh
+      - name: CP056 adjustment consistency HTTP regression (network none)
+        run: CP056_ADJUSTMENT_ONLY=1 bash scripts/tests/cp054-finance-role-http.sh
       - run: pnpm typecheck
       - run: pnpm build
       - name: Hostinger bundle contract
