@@ -54,10 +54,13 @@ function idempotencyKey(request, body) {
   return text(request.headers["idempotency-key"]) ?? text(body?.idempotencyKey);
 }
 
-async function withTransaction(work, {verifyCustomerInvoiceAr = false, connect = null} = {}) {
+async function withTransaction(work, {verifyCustomerInvoiceAr = false, connect = null, consistentRead = false} = {}) {
   const client = connect ? await connect() : await pool.connect();
   try {
-    await client.query("begin");
+    // A billing projection spans several queries. Bind the read to one MVCC
+    // snapshot so a concurrent adjustment commit cannot mix two versions.
+    // Keep the existing admin authorization row locks and all write paths.
+    await client.query(consistentRead ? "begin isolation level repeatable read" : "begin");
     // The owner receives the same in-process PostgreSQL client. This is
     // not an HTTP call or a separate pool connection, so commit/rollback
     // of Sales Invoice, journal and AR remains one transaction boundary.
@@ -370,20 +373,22 @@ async function listInvoices(user, { admin = false } = {}) {
         [companies],
       );
       return (await attachReadAdjustments(db,result.rows)).map(mapInvoice);
-    });
+    }, {consistentRead: true});
   }
 
-  const companyIds = await accessibleCompanyIds(user);
-  const result = await query(
-    `select ${INVOICE_COLUMNS}
-       from public.sales_documents
-      where invoice_status = 'invoiced'
-        and ${tenantScopeSql({ owner: "customer_id", companyParam: 2 })}
-      order by created_at desc
-      limit 100`,
-    [user.id, companyIds],
-  );
-  return (await attachReadAdjustments(query,result.rows)).map(mapInvoice);
+  return withTransaction(async (db) => {
+    const companyIds = await accessibleCompanyIds(user, db);
+    const result = await db(
+      `select ${INVOICE_COLUMNS}
+         from public.sales_documents
+        where invoice_status = 'invoiced'
+          and ${tenantScopeSql({ owner: "customer_id", companyParam: 2 })}
+        order by created_at desc
+        limit 100`,
+      [user.id, companyIds],
+    );
+    return (await attachReadAdjustments(db,result.rows)).map(mapInvoice);
+  }, {consistentRead: true});
 }
 
 
@@ -497,13 +502,20 @@ export async function handleCustomerInvoices({ request, response, user, sendJson
       return;
     }
     if (request.method === "GET" && invoiceId != null) {
-      const row = await loadInvoice(invoiceId, user);
-      await validateAdjustmentRead(query,[row]);
+      const detail = await withTransaction(async (db) => {
+        const row = await loadInvoice(invoiceId, user, {db});
+        await validateAdjustmentRead(db,[row]);
+        return {
+          row,
+          payments: await paymentsForInvoice(row.id, row.company_id, db),
+          lines: await linesForInvoice(row.id, db),
+        };
+      }, {consistentRead: true});
       sendJson(response, 200, {
-        ...mapInvoice(row),
-        paymentProof: await paymentProofForInvoice(row),
-        payments: await paymentsForInvoice(row.id, row.company_id),
-        lines: await linesForInvoice(row.id),
+        ...mapInvoice(detail.row),
+        paymentProof: await paymentProofForInvoice(detail.row),
+        payments: detail.payments,
+        lines: detail.lines,
       });
       return;
     }
@@ -961,7 +973,7 @@ export async function handleAdminInvoices({ request, response, user, sendJson, s
         payments: await paymentsForInvoice(row.id,row.company_id,db),
         lines: await linesForInvoice(row.id,db),
       };
-    });
+    }, {consistentRead: true});
     sendJson(response, 200, {
       ...mapInvoice(detail.row),
       paymentProof: await paymentProofForInvoice(detail.row),

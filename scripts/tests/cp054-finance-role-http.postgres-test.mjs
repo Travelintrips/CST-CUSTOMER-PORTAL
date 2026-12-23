@@ -146,6 +146,68 @@ try {
      assert.equal(detail.payments[0].refundStatus,"partially_refunded");
      await expect(paths[0],cookie,200); await expect(paths[2],cookie,200);
    }
+   // Deterministic MVCC race: the API reads credit notes before waiting on the
+   // refund table lock. A single synthetic writer commits a new credit/refund
+   // and payment together, keeping the invoice's recorded net paid unchanged.
+   // Existing read-committed code returns a mixed credit/refund detail here.
+   const concurrentProjection=async(path,cookie,isList)=>{
+     const invoice=body=>isList?(Array.isArray(body)?body:body.items).find(x=>x.id===101):body;
+     const assertProjection=(body,credit,refund,outstanding)=>{
+       const row=invoice(body);
+       assert.ok(row,"fixture invoice missing");
+       assert.deepEqual([row.creditNoteAmount,row.amountPaid,row.outstanding],[credit,20,outstanding]);
+       if(!isList)assert.equal(row.payments.find(p=>p.id===1).refundedAmount,refund);
+     };
+     await db.query("BEGIN");
+     let waiting;
+     try{
+       await db.query("LOCK TABLE public.customer_portal_payment_refunds IN ACCESS EXCLUSIVE MODE");
+       await db.query(`UPDATE customer_portal_payment_refunds SET amount=20 WHERE payment_id=1;
+         UPDATE customer_portal_credit_notes SET amount=25 WHERE sales_document_id=101;
+         INSERT INTO payments(id,ref_kind,ref_id,ref_doc_number,amount,status,provider,company_id,provider_merchant_trade_no,payment_method)
+           VALUES(2,'sales',101,'QA-A',10,'paid','paylabs',1,'qa-race','portal_manual');
+         UPDATE accounting_entries SET total_debit=20,total_credit=20 WHERE id=903;
+         UPDATE accounting_entries SET total_debit=25,total_credit=25 WHERE id=904;
+         UPDATE ar_subledger SET outstanding_amount=55 WHERE invoice_id=101;`);
+       waiting=call(path,{cookie});
+       // Attach a rejection handler immediately while observing the database.
+       waiting.catch(()=>{});
+       let blocked=false;
+       for(let i=0;i<200;i++){
+         await db.query("SELECT pg_stat_clear_snapshot()");
+         const q=await db.query(`select exists(select 1 from pg_stat_activity
+           where pid<>pg_backend_pid() and wait_event_type='Lock'
+           and query like '%from public.customer_portal_payment_refunds x left join%') as waiting`);
+         if(q.rows[0].waiting){blocked=true;break}
+         await delay(50);
+       }
+       assert.ok(blocked,"API did not reach controlled refund read barrier: "+path);
+       await db.query("COMMIT");
+       const afterWrite=await adjustmentSnapshot();
+       const actual=await waiting;
+       assert.equal(actual.status,200,path+" "+JSON.stringify(actual.body));
+       assertProjection(actual.body,15,10,65);
+       assertProjection(await expect(path,cookie,200),25,20,55);
+       assert.deepEqual(await adjustmentSnapshot(),afterWrite,"concurrent reads must not mutate fixture rows");
+       console.log("CP056_CONCURRENT_SNAPSHOT_PASS",path,isList?"list":"detail");
+     } finally {
+       await db.query("ROLLBACK").catch(()=>{});
+       if(waiting)await waiting.catch(()=>{});
+       await db.query(`BEGIN;
+         UPDATE customer_portal_payment_refunds SET amount=10 WHERE payment_id=1;
+         UPDATE customer_portal_credit_notes SET amount=15 WHERE sales_document_id=101;
+         DELETE FROM payments WHERE id=2;
+         UPDATE accounting_entries SET total_debit=10,total_credit=10 WHERE id=903;
+         UPDATE accounting_entries SET total_debit=15,total_credit=15 WHERE id=904;
+         UPDATE ar_subledger SET outstanding_amount=65 WHERE invoice_id=101;
+         COMMIT;`);
+       assert.deepEqual(await adjustmentSnapshot(),clean);
+     }
+   };
+   for(const [paths,cookie] of [[customerPaths,customer],[financePaths,finance],[financePaths,owner]]){
+     await concurrentProjection(paths[0],cookie,true);
+     await concurrentProjection(paths[1],cookie,false);
+   }
    const rejected=async(paths,sql,restore,otherStatus=200)=>{
      await db.query(sql);
      const malformed=await adjustmentSnapshot();
