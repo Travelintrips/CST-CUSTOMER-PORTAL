@@ -153,3 +153,14 @@ jobs:
       - run: node --test scripts/tests/legacy-customer-data.postgres-test.mjs
         env:
           CP006_ISOLATED_DB: "1"
+
+  cp053-private-acl-postgres:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker pull postgres:17.6
+      - name: CP053 default ACL and atomic migration rollback (network isolated)
+        env:
+          CP053_PG_IMAGE: postgres:17.6
+        run: bash scripts/tests/cp053-private-acl.fixture.sh
