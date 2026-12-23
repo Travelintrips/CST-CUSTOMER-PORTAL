@@ -1111,6 +1111,39 @@ export async function handleVendorPortalRoutes({ request, response, url, user, b
     return true;
   }
 
+  if (url.pathname === "/api/portal/vendor/dashboard-stats" && request.method === "GET") {
+    // Same verified supplier identity as the existing RFQ/PO profile routes.
+    // Count only invitations and fulfilment belonging to this supplier.
+    const supplierId = Number(vendor?.supplier_id);
+    if (!Number.isSafeInteger(supplierId) || supplierId <= 0) {
+      sendError(response,403,"Supplier belum terverifikasi.");
+      return true;
+    }
+    const {rows:[stats]} = await query(`
+      with legacy_orders as (
+        select distinct q.order_id, lower(o.status::text) as status
+          from public.logistic_order_quotes q
+          join public.logistic_orders o on o.id=q.order_id
+          join public.logistic_order_rfqs r on r.id=q.rfq_id and r.order_id=o.id
+         where q.vendor_id=$1 and q.quote_status::text='approved'
+      ), market_orders as (
+        select distinct p.id,lower(p.status::text) as status
+          from public.mkt_purchase_orders p join public.mkt_rfqs r on r.id=p.rfq_id
+         where p.vendor_id=$1
+      )
+      select
+        ((select count(*) from public.logistic_order_rfqs r join public.logistic_orders o on o.id=r.order_id where $1=any(coalesce(r.vendor_ids,'{}'::int[])))
+          +(select count(*) from public.mkt_vendor_quotes q join public.mkt_rfqs r on r.id=q.rfq_id where q.vendor_id=$1))::int as received,
+        ((select count(*) from public.logistic_order_quotes q join public.logistic_order_rfqs r on r.id=q.rfq_id and r.order_id=q.order_id where q.vendor_id=$1)
+          +(select count(*) from public.mkt_vendor_quotes q join public.mkt_rfqs r on r.id=q.rfq_id where q.vendor_id=$1 and q.status::text in ('submitted','selected')))::int as submitted,
+        ((select count(*) from legacy_orders where status not in ('completed','done','delivered','cancelled','canceled'))
+          +(select count(*) from market_orders where status not in ('completed','closed','cancelled','canceled','vendor_rejected','rejected_goods')))::int as pending,
+        ((select count(*) from legacy_orders where status in ('completed','done','delivered'))
+          +(select count(*) from market_orders where status in ('completed','closed')))::int as completed`,[supplierId]);
+    sendJson(response,200,{rfqReceived:stats.received,rfqSubmitted:stats.submitted,fulfillmentPending:stats.pending,completedOrders:stats.completed});
+    return true;
+  }
+
   if (url.pathname === "/api/portal/vendor/vendor-profile" && request.method === "GET") {
     sendJson(response, 200, {
       vendorProfile: vendor ? {

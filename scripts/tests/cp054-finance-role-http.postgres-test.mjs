@@ -24,11 +24,30 @@ try {
  CREATE SCHEMA portal_rate_limit; CREATE TABLE portal_rate_limit.buckets(scope text,slot int,attempts int,reset_at timestamptz,primary key(scope,slot));
  CREATE TABLE portal_customers(id serial primary key,role text,account_status text default 'active',name text,email text unique,phone text,company text,customer_type text,auth_version int default 0,avatar_url text,created_at timestamptz default now(),password_hash text);
  CREATE TABLE users(id int primary key,email text,role text,system_role text,company_id int,status text,is_active boolean);
- CREATE TABLE portal_company_members(id serial primary key,portal_customer_id int,company_id int,is_active boolean);
+ CREATE TABLE portal_company_members(id serial primary key,portal_customer_id int,company_id int,is_active boolean,buyer_role text,department text,cost_center text,approval_level int,spending_limit numeric,created_at timestamptz default now());
+ CREATE TABLE companies(id int primary key,name text,legal_name text,company_name text,code text,company_code text);
+ CREATE TABLE portal_company_requests(portal_customer_id int,requested_company_name text,requested_registration_number text,status text,matched_company_id int,created_at timestamptz);
  CREATE TABLE portal_customer_services(customer_id int,service_id int);
- CREATE TABLE portal_customer_profiles(id serial primary key,customer_id int,company_name text,company_address text,ktp_address text,additional_notes jsonb,updated_at timestamptz);
+ CREATE TABLE portal_customer_profiles(id serial primary key,customer_id int,company_name text,company_address text,ktp_address text,additional_notes jsonb,updated_at timestamptz,profile_status text,verification_status text);
+ CREATE TABLE onboarding_approvals(id int,customer_id int,status text,account_type text,created_at timestamptz);
  CREATE TABLE suppliers(id int primary key,name text,status text,registration_status text,is_active boolean,is_verified boolean,marketplace_status text);
- CREATE TABLE vendor_profiles(id int primary key,customer_id int,supplier_id int,company_name text,verification_status text,bank_account_number text,updated_at timestamptz);
+ CREATE TABLE vendor_profiles(id int primary key,customer_id int,supplier_id int,company_name text,verification_status text,bank_account_number text,updated_at timestamptz,full_address text,nib text,service_type text,legality_doc_url text);
+ CREATE TABLE logistic_orders(id int primary key,portal_customer_id int,company_id int,email text,status text,order_number text,origin text,destination text,shipment_type text,commodity text);
+ CREATE TABLE logistic_order_rfqs(id int,rfq_number text,order_id int,status text,created_at timestamptz,vendor_ids int[]);
+ CREATE TABLE logistic_order_quotes(id int,rfq_id int,order_id int,vendor_price numeric,selling_price numeric,estimated_pickup timestamptz,estimated_delivery timestamptz,vendor_notes text,quote_status text,reply_source text,created_at timestamptz,vendor_id int);
+ CREATE TABLE mkt_rfqs(id int,rfq_number text,status text,buyer_name text,buyer_company text,required_delivery_date date,delivery_address text,notes text,line_count int);
+ CREATE TABLE mkt_vendor_quotes(id int,rfq_id int,status text,valid_until timestamptz,submitted_at timestamptz,token text,created_at timestamptz,vendor_id int);
+ CREATE TABLE mkt_purchase_orders(id int,po_number text,rfq_id int,quote_id int,status text,total_amount numeric,tax_amount numeric,grand_total numeric,currency_snapshot text,confirmed_at timestamptz,created_at timestamptz,vendor_token text,vendor_token_expires_at timestamptz,vendor_id int);
+ CREATE TABLE portal_product_orders(portal_customer_id int,company_id int,email text,status text);
+ CREATE TABLE customer_service_requests(portal_customer_id int,customer_id int,company_id int,customer_email text,status text);
+ CREATE TABLE trucking_booking_requests(portal_customer_id int,customer_id int,company_id int,status text);
+ CREATE TABLE air_freight_orders(portal_customer_id int,customer_id int,company_id int,customer_email text,status text,tracking_status text);
+ CREATE TABLE ocean_freight_orders(portal_customer_id int,customer_id int,company_id int,customer_email text,status text,tracking_status text);
+ CREATE TABLE company_settings(id int,company_id text,company_name text,company_phone text,company_address text,company_email text,logo_url text,updated_at timestamptz);
+ CREATE TABLE portal_content(key text,value text,locale text);
+ CREATE TABLE portal_customer_notifications(id int,event_key text,type text,title text,message text,payload jsonb,is_read boolean,created_at timestamptz,portal_customer_id int);
+ CREATE TABLE vendor_catalog_items(id int primary key,vendor_id int,name text,created_at timestamptz default now(),media_assets jsonb,is_active boolean,is_published boolean,status text);
+ CREATE TABLE vendor_notifications(id int,type text,title text,message text,payload jsonb,is_read boolean,created_at timestamptz,read_at timestamptz,vendor_id int);
  CREATE TABLE sales_documents(id int primary key,doc_number text,kind text,status text,invoice_status text,payment_status text,amount_paid numeric,customer_id int,customer_name text,total_amount numeric,grand_total numeric,company_id int,due_date date,invoice_number text,invoice_date date,created_at timestamptz default now(),updated_at timestamptz default now(),notes text,proof_url text,payment_proof_token text,proof_uploaded_at timestamptz,proof_remarks text);
  CREATE TABLE sales_document_lines(id int primary key,document_id int,product_id int,name text,description text,quantity numeric,unit_price numeric,subtotal numeric,sales_uom_id int,base_qty numeric,meta jsonb,product_scope text,service_scope text);
  CREATE TABLE payments(id int primary key,ref_kind text,ref_id int,ref_doc_number text,amount numeric,status text,provider text,company_id int,provider_order_id text,provider_merchant_trade_no text,payment_method text,payment_url text,raw jsonb,expired_at timestamptz,paid_at timestamptz,created_at timestamptz default now(),updated_at timestamptz default now());
@@ -42,8 +61,17 @@ try {
  INSERT INTO users VALUES(40,'dev-admin@dev.local','admin','admin',1,'active',true),
  (60,'owner@example.invalid','super_admin','super_admin',null,'active',true);
  INSERT INTO portal_company_members(portal_customer_id,company_id,is_active) VALUES(1,1,true),(2,3,true),(3,1,true),(4,1,true);
+ INSERT INTO companies VALUES(1,'Fixture Company A',null,null,'QA-A',null),(3,'Fixture Company B',null,null,'QA-B',null);
+ INSERT INTO portal_customer_profiles(customer_id,company_name,company_address,ktp_address,profile_status,verification_status,updated_at) SELECT id,name,'Fixture company address','Fixture personal address','active','verified',now() FROM portal_customers;
  INSERT INTO suppliers VALUES(50,'Fixture Supplier','active','approved',true,true,'active');
- INSERT INTO vendor_profiles VALUES(80,3,50,'Fixture Supplier','verified','1234567890',now());
+ INSERT INTO vendor_profiles VALUES(80,3,50,'Fixture Supplier','verified','1234567890',now(),'Fixture supplier address','QA-NIB','logistics','fixture');
+ INSERT INTO vendor_catalog_items VALUES(701,50,'QA Catalog A',now(),'[]',true,true,'approved'),(702,99,'QA Catalog B',now(),'[]',true,true,'approved');
+ INSERT INTO logistic_orders(id,portal_customer_id,company_id,email,status,order_number) VALUES(501,1,1,'a@example.invalid','completed','L-QA-A');
+ INSERT INTO logistic_order_rfqs VALUES(1,'LR-QA-A',501,'closed',now(),ARRAY[50]),(2,'LR-QA-OTHER',501,'open',now(),ARRAY[99]);
+ INSERT INTO logistic_order_quotes(id,rfq_id,order_id,quote_status,created_at,vendor_id) VALUES(1,1,501,'approved',now(),50),(2,2,501,'approved',now(),99);
+ INSERT INTO mkt_rfqs(id,rfq_number,status) VALUES(71,'MR-QA-A','awarded'),(72,'MR-QA-OTHER','awarded');
+ INSERT INTO mkt_vendor_quotes(id,rfq_id,status,vendor_id,created_at) VALUES(81,71,'submitted',50,now()),(82,72,'submitted',99,now());
+ INSERT INTO mkt_purchase_orders(id,po_number,rfq_id,quote_id,status,vendor_id,created_at) VALUES(91,'MP-QA-A',71,81,'issued',50,now()),(92,'MP-QA-OTHER',72,82,'completed',99,now());
  INSERT INTO sales_documents(id,doc_number,kind,status,invoice_status,payment_status,amount_paid,customer_id,customer_name,total_amount,grand_total,company_id,invoice_number)
  VALUES(101,'QA-A','order','confirmed','invoiced','partial',30,1,'Fixture A',100,100,1,'INV-QA-A'),
  (102,'QA-B','order','confirmed','invoiced','unpaid',0,2,'Fixture B',200,200,3,'INV-QA-B');
@@ -68,7 +96,7 @@ try {
  if(db.databaseEnvironment!=="development"||db.pool.options.connectionString!==process.env.SUPABASE_DATABASE_URL_DEV||db.pool.totalCount!==0)throw Error("unsafe fixture DB");
  db.pool.options.ssl=false;
  await import("./server/index.mjs");
- `],{cwd:process.cwd(),env:{PATH:process.env.PATH,APP_ENV:"test",NODE_ENV:"test",PORT:"18456",PORTAL_DEV_BIND_HOST:"127.0.0.1",SESSION_SECRET:secret,SUPABASE_DATABASE_URL_DEV:dsn,PORTAL_RELEASE_ID:"cp054-isolated",PORTAL_RATE_LIMIT_HMAC_KEY:"cp054-synthetic-rate-limit-secret-fixture-only",CUSTOMER_PORTAL_WA_WORKER_ENABLED:"false",CUSTOMER_PORTAL_DEV_VENDOR_WA_ENABLED:"false",PORTAL_DRAIN_DELAY_MS:"0",PORTAL_SHUTDOWN_TIMEOUT_MS:"1000"},stdio:["ignore","inherit","inherit"]});
+ `],{cwd:process.cwd(),env:{PATH:process.env.PATH,APP_ENV:process.env.CP054_BROWSER_ONLY==="1"?"development":"test",NODE_ENV:"test",PORT:"18456",PORTAL_DEV_BIND_HOST:"127.0.0.1",SESSION_SECRET:secret,SUPABASE_DATABASE_URL_DEV:dsn,PORTAL_RELEASE_ID:"cp054-isolated",...(process.env.CP054_BROWSER_ONLY==="1"?{CUSTOMER_PORTAL_PUBLIC_DIR:"/qa-assets",CUSTOMER_PORTAL_DEV_VPS_SERVE_STATIC:"1"}:{}),PORTAL_RATE_LIMIT_HMAC_KEY:"cp054-synthetic-rate-limit-secret-fixture-only",CUSTOMER_PORTAL_WA_WORKER_ENABLED:"false",CUSTOMER_PORTAL_DEV_VENDOR_WA_ENABLED:"false",PORTAL_DRAIN_DELAY_MS:"0",PORTAL_SHUTDOWN_TIMEOUT_MS:"1000"},stdio:["ignore","inherit","inherit"]});
  let ready=false;
  for(let i=0;i<60;i++){if(child.exitCode!==null)throw Error("runtime exited");try{const r=await fetch(base+"/api/readyz");const b=await r.json();if(r.ok&&b.releaseId==="cp054-isolated"){ready=true;break}}catch{}await delay(250)}
  assert.ok(ready,"isolated runtime readiness");
@@ -81,6 +109,11 @@ try {
   assert.equal(r.status,200,"password auth "+email);assert.ok(r.cookie);return r.cookie;
  };
  const customer=await login("a@example.invalid"), other=await login("b@example.invalid"), vendor=await login("v@example.invalid"), finance=await login("dev-admin@dev.local"), unassigned=await login("unassigned@example.invalid"), owner=await login("owner@example.invalid");
+ if(process.env.CP054_BROWSER_ONLY==="1"){
+   const {verifyBrowserRoles}=await import("./cp054-finance-role-browser.mjs");
+   await verifyBrowserRoles({base,customer,vendor,finance,roleFilter:process.env.CP054_BROWSER_ROLE_FILTER});
+   assert.deepEqual(await snapshot(),before);
+ } else {
  const invoices="/api/portal/me/invoices",admin="/api/portal/admin/invoices";
  const expect=async(path,cookie,status)=>{const r=await call(path,{cookie});assert.equal(r.status,status,path);return r.body};
  const a=await expect(invoices,customer,200), b=await expect(invoices,other,200);
@@ -88,6 +121,9 @@ try {
  assert.equal(a[0].outstanding,70);
  assert.equal((await expect("/api/portal/vendor/vendor-profile",vendor,200)).vendorProfile.supplierId,50);
  assert.equal((await expect("/api/portal/vendor/vendor-profile",vendor,200)).vendorProfile.bankAccountNumberMasked,"••••7890");
+ const vendorStats=await expect("/api/portal/me/dashboard-stats",vendor,200);
+ console.log("CP054_VENDOR_STATS_OBSERVED",JSON.stringify(vendorStats));
+ assert.deepEqual(vendorStats,{rfqReceived:2,rfqSubmitted:2,fulfillmentPending:1,completedOrders:1});
  console.log("CP054_SCOPE_OBSERVED",JSON.stringify({vendorInvoiceStatus:(await call(invoices,{cookie:vendor})).status,adminInvoiceIds:(await call(admin,{cookie:finance})).body.items?.map(x=>x.id)}));
  await expect(invoices,vendor,403);await expect(invoices+"/101",vendor,403);await expect("/api/portal/me/payments",vendor,403);
  assert.equal((await call(invoices+"/101/payments",{cookie:vendor,method:"POST",body:{amount:10,idempotencyKey:"cp054-denied-vendor"}})).status,403);
@@ -110,6 +146,7 @@ try {
  await expect(admin,finance,403);await expect(admin+"/101",finance,403);
  assert.deepEqual(await snapshot(),before,"no financial row changed through readback or rejected request");
  console.log("CP054_HTTP_CUSTOMER_VENDOR_FINANCE_SCOPE_AND_AR_AP_GL_READBACK_PASS");
+ }
 } finally {
  if(child&&child.exitCode===null){child.kill("SIGTERM");await Promise.race([once(child,"exit"),delay(3000)]);if(child.exitCode===null)child.kill("SIGKILL")}
  await db.end();
