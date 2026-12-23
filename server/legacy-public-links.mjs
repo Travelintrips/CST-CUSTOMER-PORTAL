@@ -6,7 +6,7 @@ const fail = (status, error, extra = {}) => ({ status, value: { error, ...extra 
 const ok = (value) => ({ status: 200, value });
 
 export function matchLegacyPublicLink(pathname) {
-  const match = /^\/api\/(customer-feedback|purchase-mini|q)\/([^/]+)$/.exec(pathname);
+  const match = /^\/api\/(customer-feedback|customer-data|purchase-mini|q)\/([^/]+)$/.exec(pathname);
   return match ? { family: match[1], key: match[2] } : null;
 }
 

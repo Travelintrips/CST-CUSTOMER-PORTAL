@@ -6,6 +6,7 @@ import { isIP } from "node:net";
 const POLICIES = new Map([
   ["legacy-customer-feedback:ip", { max: 60, windowMs: 900000 }],
   ["legacy-purchase-mini:ip", { max: 60, windowMs: 900000 }],
+  ["legacy-customer-data:ip", { max: 60, windowMs: 900000 }],
   ["legacy-q:ip", { max: 60, windowMs: 900000 }],
   [
     "signup:ip",

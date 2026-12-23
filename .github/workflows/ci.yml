@@ -142,3 +142,6 @@ jobs:
       - run: node --test scripts/tests/legacy-purchase-mini.postgres-test.mjs
         env:
           CP006_ISOLATED_DB: "1"
+      - run: node --test scripts/tests/legacy-customer-data.postgres-test.mjs
+        env:
+          CP006_ISOLATED_DB: "1"

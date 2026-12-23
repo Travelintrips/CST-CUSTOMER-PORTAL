@@ -26,6 +26,7 @@ ALTER TABLE portal_rate_limit.buckets ADD CONSTRAINT buckets_scope_check CHECK (
     'public-tracking:order',
     'legacy-customer-feedback:ip',
     'legacy-q:ip',
-    'legacy-purchase-mini:ip'
+    'legacy-purchase-mini:ip',
+    'legacy-customer-data:ip'
 ));
 COMMIT;
