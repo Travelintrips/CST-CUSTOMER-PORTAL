@@ -2256,7 +2256,7 @@ async function safeServiceQuery(source, sql, params = []) {
       code: error?.code ?? null,
       message: error?.message ?? String(error),
     });
-    return { rows: [], rowCount: 0 };
+    return { rows: [], rowCount: 0, failedSource: source };
   }
 }
 
@@ -2400,7 +2400,13 @@ async function loadServiceRows() {
       customer_company: "",
     })),
   ];
-  return mapped;
+  const failedSources = [rfqs, logistic, products, serviceRequests, quickQuotes, airFreight, oceanFreight]
+    .map((result) => result.failedSource).filter(Boolean);
+  return { rows: mapped, failedSources };
+}
+
+function serviceSourceUnavailable(result, service = "all") {
+  return service === "all" ? result.failedSources.length > 0 : result.failedSources.includes(service);
 }
 
 function filteredRows(rows, url) {
@@ -2652,8 +2658,9 @@ async function handleServiceOperations(ctx) {
     return;
   }
   if (request.method === "GET" && detailMatch) {
-    const rows = await loadServiceRows();
-    const row = rows.find((item) => item.service_key === detailMatch[1] && item.id === Number(detailMatch[2]));
+    const result = await loadServiceRows();
+    if (serviceSourceUnavailable(result, detailMatch[1])) return adminError(ctx, 503, "Sumber transaksi tidak tersedia. Muat ulang sebelum mencoba lagi.");
+    const row = result.rows.find((item) => item.service_key === detailMatch[1] && item.id === Number(detailMatch[2]));
     if (!row) return adminError(ctx, 404, "Transaksi canonical tidak ditemukan.");
     let history = [];
     let projection = { timeline: { source: `public.${detailMatch[1]}`, currentStatus: row.status, events: [] }, operations: { fulfillment: { status: "not_applicable", links: 0, submissions: 0, latestSubmissionAt: null, display: null }, tracking: { status: "not_applicable", source: null, currentStatus: null, events: [], display: null }, pod: { status: "not_applicable", available: false, items: [] }, receipts: { status: "not_applicable", count: 0 }, completion: { status: TERMINAL_STATUSES.has(String(row.status).toLowerCase()) ? "completed" : "in_progress", currentStatus: row.status, source: `public.${detailMatch[1]}` } } };
@@ -2856,8 +2863,9 @@ async function handleServiceOperations(ctx) {
     return;
   }
   if (request.method === "POST" && actionMatch) {
-    const rows = await loadServiceRows();
-    const row = rows.find((item) => item.service_key === actionMatch[1] && item.id === Number(actionMatch[2]));
+    const result = await loadServiceRows();
+    if (serviceSourceUnavailable(result, actionMatch[1])) return adminError(ctx, 503, "Sumber transaksi tidak tersedia. Muat ulang sebelum mencoba lagi.");
+    const row = result.rows.find((item) => item.service_key === actionMatch[1] && item.id === Number(actionMatch[2]));
     if (!row) return adminError(ctx, 404, "Transaksi canonical tidak ditemukan.");
     const action = text((ctx.body ?? {}).action);
     const reason = text((ctx.body ?? {}).reason) || null;
@@ -3064,7 +3072,11 @@ async function handleServiceOperations(ctx) {
     return;
   }
   if (request.method !== "GET") return adminError(ctx, 405, "Method tidak didukung.");
-  const rows = filteredRows(await loadServiceRows(), url);
+  const result = await loadServiceRows();
+  if (serviceSourceUnavailable(result, text(url.searchParams.get("service"), "all"))) {
+    return adminError(ctx, 503, "Data antrean tidak tersedia. Muat ulang sebelum mencoba lagi.");
+  }
+  const rows = filteredRows(result.rows, url);
   const offset = Math.max(Number(url.searchParams.get("offset") ?? 0), 0);
   const limit = Math.min(Math.max(Number(url.searchParams.get("limit") ?? 50), 1), 200);
   const summary = Object.values(rows.reduce((acc, row) => {

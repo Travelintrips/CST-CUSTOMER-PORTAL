@@ -81,6 +81,17 @@ try {
  INSERT INTO ar_subledger VALUES(1,101,900,100,30,70),(3,102,902,200,0,200);
  INSERT INTO vendor_invoices VALUES(55,1,'posted',901,80);
  `);
+ // Complete the ancillary service-operation read schema in this disposable fixture.
+ await db.query(`
+ ALTER TABLE mkt_rfqs ADD COLUMN approval_status text, ADD COLUMN buyer_email text, ADD COLUMN buyer_phone text, ADD COLUMN company_id int, ADD COLUMN portal_customer_id int, ADD COLUMN created_at timestamptz, ADD COLUMN updated_at timestamptz;
+ ALTER TABLE logistic_orders ADD COLUMN operational_status text, ADD COLUMN admin_approval_status text, ADD COLUMN customer_name text, ADD COLUMN phone text, ADD COLUMN company_name text, ADD COLUMN created_at timestamptz, ADD COLUMN updated_at timestamptz, ADD COLUMN notes text, ADD COLUMN final_selling_price numeric, ADD COLUMN quotation_sent_at timestamptz, ADD COLUMN customer_quote_status text, ADD COLUMN terms_conditions text, ADD COLUMN quote_notes text, ADD COLUMN payment_status text, ADD COLUMN payment_proof_url text, ADD COLUMN grand_total numeric;
+ ALTER TABLE portal_product_orders ADD COLUMN id int, ADD COLUMN order_number text, ADD COLUMN customer_name text, ADD COLUMN phone text, ADD COLUMN created_at timestamptz, ADD COLUMN updated_at timestamptz, ADD COLUMN notes text, ADD COLUMN shipping_address text, ADD COLUMN vendor_name_selected text, ADD COLUMN vendor_quoted_price numeric;
+ ALTER TABLE customer_service_requests ADD COLUMN id int, ADD COLUMN request_number text, ADD COLUMN customer_name text, ADD COLUMN customer_phone text, ADD COLUMN customer_company text, ADD COLUMN request_type text, ADD COLUMN trade_type text, ADD COLUMN notes text, ADD COLUMN admin_notes text, ADD COLUMN created_at timestamptz, ADD COLUMN updated_at timestamptz;
+ CREATE TABLE portal_quick_quotes(id int primary key,quote_number text,status text,name text,email text,phone text,company text,service_category text,origin text,destination text,description text,created_at timestamptz,updated_at timestamptz,admin_notes text);
+ ALTER TABLE air_freight_orders ADD COLUMN id int, ADD COLUMN order_number text, ADD COLUMN customer_name text, ADD COLUMN customer_phone text, ADD COLUMN customer_company text, ADD COLUMN origin_airport text, ADD COLUMN destination_airport text, ADD COLUMN estimated_price_idr numeric, ADD COLUMN final_price_idr numeric, ADD COLUMN grand_total numeric, ADD COLUMN pricing_breakdown jsonb, ADD COLUMN notes text, ADD COLUMN created_at timestamptz, ADD COLUMN updated_at timestamptz;
+ ALTER TABLE ocean_freight_orders ADD COLUMN id int, ADD COLUMN order_number text, ADD COLUMN customer_name text, ADD COLUMN customer_phone text, ADD COLUMN origin_port text, ADD COLUMN destination_port text, ADD COLUMN estimated_price_idr numeric, ADD COLUMN final_price_idr numeric, ADD COLUMN grand_total numeric, ADD COLUMN pricing_breakdown jsonb, ADD COLUMN customer_notes text, ADD COLUMN created_at timestamptz, ADD COLUMN updated_at timestamptz;
+ INSERT INTO portal_quick_quotes(id,quote_number,status,name,phone,created_at) VALUES(601,'CP055-QA-QUOTE','submitted','QA only','08123456789',now());
+ `);
  const snapshot=async()=> (await db.query(`select jsonb_build_object(
  'sales',(select jsonb_agg(to_jsonb(s) order by id) from sales_documents s),
  'payments',(select jsonb_agg(to_jsonb(p) order by id) from payments p),
@@ -109,7 +120,27 @@ try {
   assert.equal(r.status,200,"password auth "+email);assert.ok(r.cookie);return r.cookie;
  };
  const customer=await login("a@example.invalid"), other=await login("b@example.invalid"), vendor=await login("v@example.invalid"), finance=await login("dev-admin@dev.local"), unassigned=await login("unassigned@example.invalid"), owner=await login("owner@example.invalid");
- if(process.env.CP054_BROWSER_ONLY==="1"){
+ if(process.env.CP055_SERVICE_ONLY==="1"){
+   const root="/api/portal/admin/service-operations";
+   const get=async(path,cookie=finance)=>call(root+path,{cookie});
+   const initial=await get(""); assert.equal(initial.status,200); assert.ok(initial.body.total>=1);
+   assert.equal((await get("?service=quote-request")).body.total,1);
+   const empty=await get("?service=quote-request&search=nonexistent-qa");assert.equal(empty.status,200);assert.equal(empty.body.total,0);
+   assert.equal((await get("/quote-request/601")).status,200);
+   assert.equal((await get("",customer)).status,403); assert.equal((await get("",vendor)).status,403);
+   await db.query("ALTER TABLE public.mkt_rfqs RENAME TO cp055_unavailable_rfqs");
+   for(const path of ["","?service=marketplace","/marketplace/71"]){
+     const unavailable=await get(path);assert.equal(unavailable.status,503,path);assert.equal(unavailable.body.total,undefined);assert.equal(unavailable.body.data,undefined);
+   }
+   const action=await call(root+"/marketplace/71/actions",{cookie:finance,method:"POST",body:{action:"approve"}});
+   assert.equal(action.status,503); // No write may occur against unavailable canonical source.
+   const healthy=await get("?service=quote-request");assert.equal(healthy.status,200);assert.equal(healthy.body.total,1);
+   assert.equal((await get("/quote-request/601")).status,200);
+   await db.query("ALTER TABLE public.cp055_unavailable_rfqs RENAME TO mkt_rfqs");
+   const recovered=await get("");assert.equal(recovered.status,200);assert.deepEqual(recovered.body,initial.body);
+   assert.deepEqual(await snapshot(),before);
+   console.log("CP055_SERVICE_AVAILABILITY_PASS healthy, true-empty, denied-roles, aggregate-failure, filtered-failure, detail-failure, action-failure, healthy-source, recovery, finance-snapshot");
+ } else if(process.env.CP054_BROWSER_ONLY==="1"){
    const {verifyBrowserRoles}=await import("./cp054-finance-role-browser.mjs");
    await verifyBrowserRoles({base,customer,vendor,finance,roleFilter:process.env.CP054_BROWSER_ROLE_FILTER});
    assert.deepEqual(await snapshot(),before);

@@ -52,6 +52,8 @@ jobs:
         run: bash scripts/tests/dev-internal-vendor-po-pg16.sh
       - name: CP054 authenticated finance role HTTP regression (network none)
         run: bash scripts/tests/cp054-finance-role-http.sh
+      - name: CP055 service source availability HTTP regression (network none)
+        run: CP055_SERVICE_ONLY=1 bash scripts/tests/cp054-finance-role-http.sh
       - run: pnpm typecheck
       - run: pnpm build
       - name: Hostinger bundle contract

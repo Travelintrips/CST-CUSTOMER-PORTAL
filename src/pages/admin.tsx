@@ -1,3 +1,4 @@
+import { readServiceWorkloadCount, ServiceWorkloadBadge } from "@/components/admin/ServiceWorkloadBadge";
 /**
  * admin.tsx — thin shell
  * Imports all modular tab components and renders the AdminPage layout
@@ -46,7 +47,7 @@ export default function AdminPage() {
   const { toast } = useToast();
   const { t } = useLanguage();
   const [pendingVendorApprovals, setPendingVendorApprovals] = useState(0);
-  const [pendingPortalWorkload, setPendingPortalWorkload] = useState(0);
+  const [pendingPortalWorkload, setPendingPortalWorkload] = useState<number | null>(null);
   const [invoice108Status, setInvoice108Status] = useState<string | null>(null);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [activeTab, setActiveTab] = useState<string>(() => {
@@ -72,8 +73,10 @@ export default function AdminPage() {
         }
         if (workloadRes.ok) {
           const workload = await workloadRes.json();
-          const count = (workload.summary ?? []).reduce((sum: number, item: { pending?: number }) => sum + Number(item.pending ?? 0), 0);
+          const count = readServiceWorkloadCount(workload.summary);
           if (!cancelled) setPendingPortalWorkload(count);
+        } else if (!cancelled) {
+          setPendingPortalWorkload(null);
         }
         // The automatic issuer can return HTTP 200 with blocked=true.
         // Never mistake a successful HTTP response for a posted invoice.
@@ -89,7 +92,7 @@ export default function AdminPage() {
               : null);
           }
         }
-      } catch { /* silent */ }
+      } catch { if (!cancelled) setPendingPortalWorkload(null); }
     };
     loadPendingCount();
     const interval = setInterval(loadPendingCount, 30000);
@@ -194,9 +197,7 @@ export default function AdminPage() {
                   className={sidebarBtnCls("service-operations")}>
                   <Inbox className="h-4 w-4 shrink-0" strokeWidth={2} />
                   <span className="flex-1">Semua Layanan</span>
-                  {pendingPortalWorkload > 0 && (
-                    <span className="ml-auto bg-amber-500 text-white text-[10px] font-bold px-1.5 py-0.5 rounded-full min-w-5 text-center">{pendingPortalWorkload}</span>
-                  )}
+                  <ServiceWorkloadBadge count={pendingPortalWorkload} />
                 </button>
                 <button type="button" onClick={() => window.location.assign("/admin/trucking")}
                   className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-md text-xs lg:text-[13px] font-medium text-slate-300 hover:text-white hover:bg-slate-800 transition">
@@ -313,9 +314,7 @@ export default function AdminPage() {
                   <TabsTrigger value="service-operations" className={TABS_TRIGGER_CLS}>
                     <Inbox className="h-4 w-4 shrink-0" strokeWidth={2} />
                     <span className="flex-1 text-left">Semua Layanan</span>
-                    {pendingPortalWorkload > 0 && (
-                      <span className="ml-auto bg-amber-500 text-white text-[10px] font-bold px-1.5 py-0.5 rounded-full min-w-5 text-center">{pendingPortalWorkload}</span>
-                    )}
+                    <ServiceWorkloadBadge count={pendingPortalWorkload} />
                   </TabsTrigger>
                   <button type="button" onClick={() => window.location.assign("/admin/trucking")} className={TABS_TRIGGER_CLS}>
                     <Truck className="h-4 w-4 shrink-0" strokeWidth={2} />
