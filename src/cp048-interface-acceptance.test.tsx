@@ -97,10 +97,10 @@ describe("CP048 new interface acceptance: proof-aware quotation and finance avai
   const doc={id:"qa-1",type:"pod",title:"POD-CP048",reference:"QA",status:"available",createdAt:invoice.createdAt,url:"/api/portal/me/documents/qa-1"};
   vi.stubGlobal("fetch",vi.fn(async(url:string)=>url.endsWith("/invoices")?(fail?response({error:"unavailable"},503):response([invoice])):response([doc])));
   mount(PortalDokumen);
-  expect(await screen.findByText(/Daftar invoice belum dapat diverifikasi/)).toBeTruthy();
+  expect(await screen.findByText(/Daftar invoice gagal dimuat/)).toBeTruthy();
   expect(await screen.findByText("POD-CP048")).toBeTruthy();
   expect(screen.queryByText("portalDokumen.emptyTitle")).toBeNull();
-  fail=false;fireEvent.click(screen.getByRole("button",{name:"Muat ulang daftar invoice"}));
+  fail=false;fireEvent.click(screen.getByRole("button",{name:"Coba lagi"}));
   expect(await screen.findByText("INV-CP048")).toBeTruthy();
   fireEvent.change(screen.getByPlaceholderText("portalDokumen.searchPlaceholder"),{target:{value:"POD-CP048"}});
   expect(screen.queryByText("INV-CP048")).toBeNull();

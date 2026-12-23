@@ -25,9 +25,12 @@ function synthLegacyToken() {
 }
 
 describe("DEV public single sign-in protective boundaries",()=>{
- it("disables predictable legacy devportal tokens only when public DEV mode is ON",()=>{
+ it("rejects predictable legacy devportal tokens unless explicitly configured in an isolated test",()=>{
   configure(false);
   const token=synthLegacyToken();
+  expect(verifySession(token)).toBeNull();
+  vi.stubEnv("CUSTOMER_PORTAL_TEST_AUTH_ENABLED","true");
+  vi.stubEnv("DEV_PORTAL_SECRET","cst-dev-portal-fallback-2025");
   expect(verifySession(token)).toMatchObject({role:"admin",tokenFamily:"devportal"});
   configure(true);
   expect(verifySession(token)).toBeNull();
@@ -49,9 +52,9 @@ describe("DEV public single sign-in protective boundaries",()=>{
   expect(sessionCookies(token)[0]).not.toContain("Secure");
  });
  it("disables unauthenticated dev-login endpoint and test OTP disclosure in public DEV",()=>{
-  expect(backend).toContain("if (IS_PRODUCTION || DEV_PUBLIC_SINGLE_LOGIN)");
-  expect(provider).toContain('!IS_PRODUCTION && !DEV_PUBLIC_SINGLE_LOGIN');
-  expect(provider).toContain('!IS_PRODUCTION && process.env.REPLIT_DEPLOYMENT !== "1" && !DEV_PUBLIC_SINGLE_LOGIN');
+  expect(backend).toContain("if (!isIsolatedTestAuthEnabled())");
+  expect(provider).toContain('devLogin: SAFE_DEV_AUTH');
+  expect(provider).toContain('const SAFE_DEV_AUTH = isIsolatedTestAuthEnabled();');
   expect(provider).toContain('...(SAFE_DEV_AUTH ? { _dev_code: code } : {})');
   expect(provider).toContain('...(SAFE_DEV_AUTH ? { _dev_reset_url: resetUrl.toString() } : {})');
   expect(provider).toContain('IS_PRODUCTION || DEV_PUBLIC_SINGLE_LOGIN ? "; Secure" : ""');

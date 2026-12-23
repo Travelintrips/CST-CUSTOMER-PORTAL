@@ -140,7 +140,7 @@ export default function PortalInvoice() {
       const response = await fetch(`/api/portal/me/invoices/${id}`, { credentials: "include", cache: "no-store" });
       const body = await response.json();
       if (!response.ok) throw new Error(body.message ?? body.error ?? "Gagal memuat detail invoice");
-      if(!body||body.id!==id)throw Error("Identitas invoice tidak sesuai.");
+      if(!body||body.id!==id)throw Error("Detail invoice tidak sesuai dengan invoice yang dipilih.");
       if(generation===detailRequest.current)setSelected(body as InvoiceDetail);
     } catch (cause) {
       if(generation===detailRequest.current)setDetailError(cause instanceof Error ? cause.message : "Gagal memuat detail invoice");
@@ -223,7 +223,7 @@ export default function PortalInvoice() {
             </div>
           ) : isError ? (
             <div role="alert" className="space-y-3 p-6 text-sm text-red-700">
-              <p>Daftar invoice belum dapat diverifikasi. Saldo dan pembayaran tidak tersedia.</p>
+              <p>Daftar invoice gagal dimuat. Coba lagi.</p>
               <Button type="button" variant="outline" disabled={isFetching} onClick={() => void refetch()}>
                 Muat ulang daftar invoice
               </Button>

@@ -82,7 +82,8 @@ describe("Customer Portal DEV idle database errors", () => {
       vi.stubEnv("CUSTOMER_PORTAL_DEV_DIRECT_IPV6", "false");
     }
     const db = await import("../server/db.mjs");
-    expect(db.pool.listenerCount("error")).toBe(0);
+    // The integration candidate safely evicts idle errors in all modes, without reconnecting.
+    expect(db.pool.listenerCount("error")).toBe(1);
     await db.closeDatabase();
   });
 });

@@ -80,6 +80,7 @@ const issued=()=>({
 async function sqlMock(statement,params=[]){
   const q=String(statement).toLowerCase().trim();
   m.sql.push(q);
+  if(q === "select to_regclass('public.customer_portal_credit_notes') is not null as installed") return {rows:[{installed:false}]};
   if(q==="begin"||q==="commit"||q==="rollback")return {rows:[]};
   if(q.includes("row_security_active(")) {
     const scopedRole=m.dbRoleOverride ?? (m.companyId===3

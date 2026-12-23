@@ -27,8 +27,8 @@ const user=(id=501,email="owner@example.invalid")=>({
 const payment=(companyId=1)=>({
   id:7001,ref_kind:"sales",ref_id:201,ref_doc_number:"SO-QA-201",
   amount:"40.00",status:"pending",company_id:companyId,
-  provider:"paylabs",provider_order_id:null,
-  provider_merchant_trade_no:"QA-PAY-7001",payment_method:"bank",
+  provider:"paylabs",provider_order_id:"portal-201-QA-PAY-7001",
+  provider_merchant_trade_no:"QA-PAY-7001",payment_method:"portal_manual",raw:{source:"customer_portal",idempotencyKey:"QA-PAY-7001"},
   payment_url:null,expired_at:null,paid_at:null,
   created_at:"2026-11-19",updated_at:"2026-11-19",
 });
@@ -58,6 +58,8 @@ function setup(overrides={}) {
   const db=async(statement,params=[])=>{
     const sql=String(statement).toLowerCase().trim();
     m.sql.push({sql,params});
+    if(sql.startsWith("select to_regclass('public.customer_portal_") && sql.endsWith("is not null as installed")) return {rows:[{installed:false}]};
+    if(sql === "select ref_id from public.payments where id = $1 and ref_kind = 'sales'") return {rows:[{ref_id:201}]};
     if(sql==="begin")return {rows:[]};
     if(sql==="commit"){m.commits++;return {rows:[]}}
     if(sql==="rollback"){m.rollbacks++;return {rows:[]}}
@@ -92,6 +94,7 @@ function setup(overrides={}) {
       return {rows:[{...payment(f.paymentCompanyId),status:f.status}]};
     }
     if(sql.includes("coalesce(sum(amount) filter")){
+      if(sql.includes("invalid_amounts")) return {rows:[{paid:f.paidAmount,reserved:f.status==="pending"?f.paymentAmount:"0.00",invalid_amounts:0}]};
       if(sql.includes("as paid"))return {rows:[{paid:f.paidSumOverride??f.paidAmount}]};
       return {rows:[{amount_paid:f.paymentAmount}]};
     }
@@ -110,7 +113,7 @@ function setup(overrides={}) {
     }
     if(sql.startsWith("update public.sales_documents")){
       f.paidAmount=String(params[1]);
-      return {rows:[],rowCount:1};
+      return {rows:[{...invoice(f.companyId),amount_paid:f.paidAmount,payment_status:params[2]}],rowCount:1};
     }
     if(sql.includes("insert into public.activity_logs"))return {rows:[]};
     // Existing best-effort customer inbox recipient lookup is still
@@ -289,7 +292,9 @@ describe("admin Invoice payment authorization: current company and identity",()=
     expect(response.items.map(x=>x.refId)).toEqual([203]);
     const q=m.sql.find(x=>x.sql.includes("from public.payments p")&&x.sql.includes("join public.sales_documents s"));
     expect(q.params).toEqual([[3]]);
-    expect(q.sql).toContain("p.company_id is null or p.company_id=s.company_id");
+    expect(q.sql).toContain("p.company_id=any($1::int[])");
+    expect(q.sql).toContain("s.company_id is not distinct from p.company_id");
+    expect(q.sql).toContain("s.id is null as reconciliation_required");
     expect(m.commits).toBe(1);
   });
 

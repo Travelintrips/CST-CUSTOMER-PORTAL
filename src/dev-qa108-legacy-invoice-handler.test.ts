@@ -50,6 +50,7 @@ const qa108 = () => ({
 const sqlMock = async (statement) => {
   const q = String(statement).toLowerCase().trim();
   m.sql.push(q);
+  if(q === "select to_regclass('public.customer_portal_credit_notes') is not null as installed") return {rows:[{installed:false}]};
   if (q === "begin" || q === "rollback" || q === "commit") return { rows: [] };
   if (q.startsWith("select") && q.includes("from public.sales_documents") && q.includes("for update"))
     return { rows: [m.row] };
