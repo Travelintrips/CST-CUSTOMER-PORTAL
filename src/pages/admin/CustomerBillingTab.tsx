@@ -14,6 +14,7 @@ type Invoice = {
   invoiceStatus: string;
   paymentStatus: string;
   documentStatus: string;
+  reconciliationRequired?: boolean;
   dueDate: string | null;
   createdAt: string;
 };
@@ -27,6 +28,11 @@ type Payment = {
   amount: number;
   status: string;
   paymentMethod?: string | null;
+  provider?: string;
+  providerOrderId?: string | null;
+  providerMerchantTradeNo?: string | null;
+  paymentUrl?: string | null;
+  reconciliationRequired?: boolean;
   createdAt: string;
 };
 
@@ -57,9 +63,11 @@ export function CustomerBillingTab({ initialView = "all" }: { initialView?: "all
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState<number | null>(null);
   const [error, setError] = useState("");
+  const [available, setAvailable] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
+    setAvailable(false);
     setError("");
     try {
       const headers = getAuthHeaders();
@@ -71,9 +79,13 @@ export function CustomerBillingTab({ initialView = "all" }: { initialView?: "all
       const paymentBody = await paymentResponse.json();
       if (!invoiceResponse.ok) throw new Error(invoiceBody.message ?? "Gagal memuat invoice");
       if (!paymentResponse.ok) throw new Error(paymentBody.message ?? "Gagal memuat payment");
-      setInvoices(invoiceBody.items ?? []);
-      setPayments(paymentBody.items ?? []);
+      if (!Array.isArray(invoiceBody.items) || !Array.isArray(paymentBody.items)) throw new Error("Data finance tidak valid.");
+      setInvoices(invoiceBody.items);
+      setPayments(paymentBody.items);
+      setAvailable(true);
     } catch (cause) {
+      setInvoices([]);
+      setPayments([]);
       setError(cause instanceof Error ? cause.message : "Gagal memuat data finance");
     } finally {
       setLoading(false);
@@ -83,6 +95,7 @@ export function CustomerBillingTab({ initialView = "all" }: { initialView?: "all
   useEffect(() => { void load(); }, [load]);
 
   async function issueInvoice(id: number) {
+    if (!available || loading || busy !== null) return;
     setBusy(id);
     try {
       const response = await fetch(`/api/portal/admin/invoices/${id}/action`, {
@@ -102,6 +115,7 @@ export function CustomerBillingTab({ initialView = "all" }: { initialView?: "all
   }
 
   async function markPaymentStatus(id: number, status: "paid") {
+    if (!available || loading || busy !== null) return;
     setBusy(id);
     try {
       const response = await fetch(`/api/portal/admin/payments/${id}/status`, {
@@ -127,14 +141,14 @@ export function CustomerBillingTab({ initialView = "all" }: { initialView?: "all
           <h2 className="text-xl font-semibold text-slate-900">Invoice & Payment Customer</h2>
           <p className="text-sm text-slate-500 mt-1">Menggunakan sales_documents dan payments canonical.</p>
         </div>
-        <button type="button" onClick={() => void load()} className="inline-flex items-center gap-2 rounded-lg border px-3 py-2 text-sm hover:bg-slate-50">
+        <button type="button" onClick={() => void load()} disabled={loading || busy !== null} className="inline-flex items-center gap-2 rounded-lg border px-3 py-2 text-sm hover:bg-slate-50">
           <RefreshCw className="h-4 w-4" /> Refresh
         </button>
       </div>
-      {error && <div className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700">{error}</div>}
+      {error && <div role="alert" className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700">{error}</div>}
       {loading ? (
         <div className="flex items-center gap-2 py-12 text-sm text-slate-500"><Loader2 className="h-4 w-4 animate-spin" /> Memuat data finance…</div>
-      ) : (
+      ) : available ? (
         <>
           {initialView === "all" && <section className="rounded-xl border bg-white overflow-hidden">
             <div className="border-b px-5 py-4">
@@ -154,8 +168,8 @@ export function CustomerBillingTab({ initialView = "all" }: { initialView?: "all
                       Sisa {money(invoice.outstanding)} · {statusLabel[invoice.invoiceStatus] ?? invoice.invoiceStatus} · {statusLabel[invoice.paymentStatus] ?? invoice.paymentStatus}
                     </p>
                   </div>
-                  {invoice.invoiceStatus !== "invoiced" && (
-                    <button type="button" disabled={busy === invoice.id} onClick={() => void issueInvoice(invoice.id)}
+                  {invoice.invoiceStatus !== "invoiced" && ["confirmed", "done", "completed"].includes(invoice.documentStatus) && !invoice.reconciliationRequired && (
+                    <button type="button" disabled={busy !== null} onClick={() => void issueInvoice(invoice.id)}
                       className="inline-flex items-center gap-2 rounded-lg bg-sky-600 px-3 py-2 text-sm font-medium text-white hover:bg-sky-700 disabled:opacity-50">
                       {busy === invoice.id ? <Loader2 className="h-4 w-4 animate-spin" /> : <FileCheck2 className="h-4 w-4" />} Terbitkan invoice
                     </button>
@@ -170,7 +184,16 @@ export function CustomerBillingTab({ initialView = "all" }: { initialView?: "all
             </div>
             <div className="divide-y">
               {payments.length === 0 && <p className="px-5 py-8 text-sm text-slate-500">Belum ada payment customer.</p>}
-              {payments.map((payment) => (
+              {payments.map((payment) => {
+                const invoice = invoices.find(item => item.id === payment.refId);
+                // This is a conservative presentation gate only; the server additionally verifies persisted raw provenance.
+                const trade = payment.providerMerchantTradeNo;
+                const manual = payment.provider === "paylabs" && payment.paymentMethod === "portal_manual" && typeof trade === "string" &&
+                  trade.length >= 8 && trade.length <= 160 && payment.providerOrderId === `portal-${payment.refId}-${trade}` && payment.paymentUrl == null;
+                const canConfirm = payment.status === "pending" && manual && !payment.reconciliationRequired &&
+                  invoice?.invoiceStatus === "invoiced" && ["confirmed","done","completed"].includes(invoice.documentStatus) &&
+                  !invoice.reconciliationRequired && Number.isFinite(payment.amount) && payment.amount > 0 && payment.amount <= invoice.outstanding;
+                return (
                 <div key={payment.id} className="flex flex-wrap items-center justify-between gap-4 px-5 py-4">
                   <div>
                     <p className="font-medium text-slate-900">{payment.invoiceNumber ?? payment.refDocNumber}</p>
@@ -182,20 +205,21 @@ export function CustomerBillingTab({ initialView = "all" }: { initialView?: "all
                       {statusLabel[payment.status] ?? payment.status} · {payment.paymentMethod ?? "—"}
                     </p>
                   </div>
-                  {payment.status === "pending" && (
+                  {payment.status === "pending" && !canConfirm && <p className="text-xs text-amber-700">Menunggu verifikasi Finance/provider atau invoice yang valid.</p>}
+                  {canConfirm && (
                     <div className="flex items-center gap-2">
-                      <button type="button" disabled={busy === payment.id} onClick={() => void markPaymentStatus(payment.id, "paid")}
+                      <button type="button" disabled={busy !== null} onClick={() => void markPaymentStatus(payment.id, "paid")}
                         className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-3 py-2 text-sm font-medium text-white hover:bg-emerald-700 disabled:opacity-50">
-                        {busy === payment.id ? <Loader2 className="h-4 w-4 animate-spin" /> : <CheckCircle2 className="h-4 w-4" />} Tandai paid
+                        {busy === payment.id ? <Loader2 className="h-4 w-4 animate-spin" /> : <CheckCircle2 className="h-4 w-4" />} Konfirmasi manual
                       </button>
                     </div>
                   )}
                 </div>
-              ))}
+              );})}
             </div>
           </section>
         </>
-      )}
+      ) : null}
     </div>
   );
 }

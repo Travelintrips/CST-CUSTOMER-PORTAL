@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, useRef } from "react";
 import { useLocation, Link, useSearch } from "wouter";
 import { isAuthenticated } from "@/lib/auth";
 import { useQuery } from "@tanstack/react-query";
@@ -12,6 +12,9 @@ interface InvoiceItem {
   invoiceNumber: string;
   amount: number;
   amountPaid?: number;
+  creditNoteAmount?: number;
+  netInvoiceAmount?: number;
+  reconciliationRequired?: boolean;
   outstanding?: number;
   status: string;
   paymentStatus?: string;
@@ -31,6 +34,9 @@ interface InvoiceDetail extends InvoiceItem {
     amount: number;
     status: string;
     paymentMethod?: string | null;
+    providerMerchantTradeNo?: string | null;
+    refundStatus?: string | null;
+    refundedAmount?: number;
     paidAt?: string | null;
     createdAt: string;
   }>;
@@ -46,6 +52,7 @@ const STATUS_COLOR: Record<string, string> = {
   paid:    "bg-emerald-100 text-emerald-700",
   overdue: "bg-red-100 text-red-700",
   pending: "bg-yellow-100 text-yellow-700",
+  cancelled: "bg-slate-200 text-slate-700",
 };
 
 const STATUS_LABEL: Record<string, string> = {
@@ -73,75 +80,102 @@ export default function PortalInvoice() {
   const [detailError, setDetailError] = useState("");
   const [paymentSubmitting, setPaymentSubmitting] = useState(false);
   const [paymentMessage, setPaymentMessage] = useState("");
+  const paymentInFlight=useRef(false);
+  const detailRequest=useRef(0);
+  const attemptedDeepLink=useRef(0);
+  const pendingKeys=useRef(new Map<number,string>());
 
   useEffect(() => {
     if (!authed) setLocation("/login");
   }, [authed, setLocation]);
 
-  const { data: invoices = [], isLoading, refetch } = useQuery<InvoiceItem[]>({
+  const { data: invoices = [], isLoading, isError, refetch } = useQuery<InvoiceItem[]>({
     queryKey: ["portal-invoices"],
     queryFn: async () => {
       const r = await fetch("/api/portal/me/invoices", { credentials: "include" });
-      if (!r.ok) return [];
-      return r.json() as Promise<InvoiceItem[]>;
+      if (!r.ok) throw new Error("Daftar invoice gagal dimuat.");
+      const body: unknown = await r.json();
+      if (!Array.isArray(body)) throw new Error("Respons daftar invoice tidak valid.");
+      return body as InvoiceItem[];
     },
     enabled: authed,
     staleTime: 60_000,
   });
 
   useEffect(() => {
-    if (!authed || !Number.isInteger(requestedInvoiceId) || requestedInvoiceId <= 0) return;
-    if (selected?.id === requestedInvoiceId || detailLoading === requestedInvoiceId) return;
+    if (!isError) return;
+    // A failed list refresh must not resurrect a previously selected detail.
+    ++detailRequest.current;
+    setSelected(null);
+    setDetailLoading(null);
+    attemptedDeepLink.current = 0;
+  }, [isError]);
+
+  useEffect(() => {
+    if (isError || !authed || !Number.isInteger(requestedInvoiceId) || requestedInvoiceId <= 0) { attemptedDeepLink.current=0; return; }
+    if (paymentInFlight.current || attemptedDeepLink.current===requestedInvoiceId || selected?.id === requestedInvoiceId || detailLoading === requestedInvoiceId) return;
     if (!invoices.some((invoice) => invoice.id === requestedInvoiceId)) return;
+    attemptedDeepLink.current=requestedInvoiceId;
     void openDetail(requestedInvoiceId);
-  }, [authed, requestedInvoiceId, invoices, selected?.id, detailLoading]);
+  }, [authed, requestedInvoiceId, invoices, selected?.id, detailLoading, isError]);
 
   if (!authed) return null;
 
-  const unpaidTotal = invoices
-    .filter(i => i.status !== "paid")
-    .reduce((s, i) => s + (i.outstanding ?? i.amount), 0);
+  const unpaidInvoices = invoices.filter(i => i.status !== "paid" && i.status !== "cancelled");
+  const totalVerified = !isError && !isLoading && unpaidInvoices.every(i =>
+    !i.reconciliationRequired && Number.isFinite(i.outstanding) && (i.outstanding ?? -1) >= 0);
+  const unpaidTotal = totalVerified ? unpaidInvoices.reduce((s, i) => s + (i.outstanding ?? 0), 0) : 0;
 
   const dateLocale = locale.startsWith("ar") ? "ar-SA" : locale.startsWith("zh") ? "zh-CN" : locale.startsWith("fr") ? "fr-FR" : "id-ID";
 
-  async function openDetail(id: number) {
+  async function openDetail(id: number, refresh=false) {
+    if(paymentInFlight.current&&!refresh)return;
+    const generation=++detailRequest.current;
+    setSelected(null);
     setDetailLoading(id);
     setDetailError("");
+    if(!refresh)setPaymentMessage("");
     try {
       const response = await fetch(`/api/portal/me/invoices/${id}`, { credentials: "include", cache: "no-store" });
       const body = await response.json();
       if (!response.ok) throw new Error(body.message ?? body.error ?? "Gagal memuat detail invoice");
-      setSelected(body as InvoiceDetail);
+      if(!body||body.id!==id)throw Error("Identitas invoice tidak sesuai.");
+      if(generation===detailRequest.current)setSelected(body as InvoiceDetail);
     } catch (cause) {
-      setDetailError(cause instanceof Error ? cause.message : "Gagal memuat detail invoice");
+      if(generation===detailRequest.current)setDetailError(cause instanceof Error ? cause.message : "Gagal memuat detail invoice");
     } finally {
-      setDetailLoading(null);
+      if(generation===detailRequest.current)setDetailLoading(null);
     }
   }
 
   async function submitPayment() {
-    if (!selected || (selected.outstanding ?? 0) <= 0 || paymentSubmitting) return;
+    if (isError || !selected || selected.status==="cancelled" || selected.status==="paid" || selected.invoiceStatus!=="invoiced" || selected.reconciliationRequired || !Number.isFinite(selected.outstanding) || (selected.outstanding ?? 0) <= 0 || detailLoading!==null || paymentSubmitting || paymentInFlight.current) return;
+    paymentInFlight.current=true;
     setPaymentSubmitting(true);
     setPaymentMessage("");
     try {
       const randomPart = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+      const key=pendingKeys.current.get(selected.id)??`portal-payment-${selected.id}-${randomPart}`;
+      pendingKeys.current.set(selected.id,key);
       const response = await fetch(`/api/portal/me/invoices/${selected.id}/payments`, {
         method: "POST",
         credentials: "include",
         headers: {
           "Content-Type": "application/json",
-          "Idempotency-Key": `portal-payment-${selected.id}-${randomPart}`,
+          "Idempotency-Key": key,
         },
         body: JSON.stringify({ paymentMethod: "portal_manual" }),
       });
       const body = await response.json();
       if (!response.ok) throw new Error(body.message ?? "Gagal membuat payment");
+      pendingKeys.current.delete(selected.id);
       setPaymentMessage("Payment berhasil dibuat dan menunggu konfirmasi admin.");
       await refetch();
-      await openDetail(selected.id);
+      await openDetail(selected.id,true);
     } catch (cause) {
       setPaymentMessage(cause instanceof Error ? cause.message : "Gagal membuat payment");
     } finally {
+      paymentInFlight.current=false;
       setPaymentSubmitting(false);
     }
   }
@@ -162,7 +196,7 @@ export default function PortalInvoice() {
             <h1 className="text-3xl font-bold text-slate-900">{t("portalInvoice.title")}</h1>
             <p className="text-slate-500 mt-1">{t("portalInvoice.subtitle")}</p>
           </div>
-          {unpaidTotal > 0 && (
+          {totalVerified && unpaidTotal > 0 && (
             <div className="flex items-center gap-2 px-4 py-2.5 bg-orange-50 border border-orange-200 rounded-xl">
               <AlertCircle className="h-4 w-4 text-orange-600 shrink-0" />
               <div>
@@ -173,6 +207,9 @@ export default function PortalInvoice() {
           )}
         </div>
 
+        {!isLoading && !isError && !totalVerified && (
+          <p role="status" className="mb-4 text-sm text-orange-800">Total saldo belum dapat diverifikasi; sebagian invoice memerlukan rekonsiliasi.</p>
+        )}
         <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
           <div className="px-6 py-4 border-b border-slate-100 flex items-center gap-3">
             <Receipt className="h-5 w-5 text-sky-600" />
@@ -182,6 +219,11 @@ export default function PortalInvoice() {
           {isLoading ? (
             <div className="space-y-3 p-6">
               {[1,2,3].map(i => <div key={i} className="h-16 bg-slate-100 rounded-xl animate-pulse" />)}
+            </div>
+          ) : isError ? (
+            <div role="alert" className="p-6 text-sm text-red-700">
+              <p>Daftar invoice belum dapat diverifikasi. Saldo dan pembayaran tidak tersedia.</p>
+              <Button size="sm" variant="outline" className="mt-2" onClick={() => void refetch()}>Coba lagi</Button>
             </div>
           ) : invoices.length > 0 ? (
             <div className="divide-y divide-slate-100">
@@ -225,7 +267,7 @@ export default function PortalInvoice() {
                       size="sm"
                       variant="outline"
                       onClick={() => void openDetail(inv.id)}
-                      disabled={detailLoading === inv.id}
+                      disabled={detailLoading === inv.id || paymentSubmitting}
                       className="text-[12px] h-8 px-3 gap-1.5 shrink-0"
                     >
                       {detailLoading === inv.id ? "Memuat…" : "Lihat detail"}
@@ -256,7 +298,7 @@ export default function PortalInvoice() {
           </div>
         )}
 
-        {selected && (
+        {selected && !isError && (
           <section className="mt-6 bg-white rounded-2xl border border-slate-200 overflow-hidden">
             <div className="px-6 py-4 border-b border-slate-100 flex items-center justify-between gap-3">
               <div>
@@ -265,7 +307,8 @@ export default function PortalInvoice() {
               </div>
               <button
                 type="button"
-                onClick={() => { setSelected(null); setPaymentMessage(""); setLocation("/portal-invoice"); }}
+                disabled={paymentSubmitting}
+                onClick={() => { if(paymentInFlight.current)return; ++detailRequest.current; setDetailLoading(null); setSelected(null); setPaymentMessage(""); setLocation("/portal-invoice"); }}
                 className="text-sm text-slate-500 hover:text-slate-800"
               >
                 Tutup
@@ -276,6 +319,7 @@ export default function PortalInvoice() {
                 <div>
                   <p className="text-xs text-slate-400">Total invoice</p>
                   <p className="font-semibold text-slate-800">{idr(selected.amount)}</p>
+                  {(selected.creditNoteAmount ?? 0)>0 && <><p className="text-xs text-slate-500">Credit note: −{idr(selected.creditNoteAmount ?? 0)}</p><p className="text-sm font-medium">Total bersih: {idr(selected.netInvoiceAmount ?? selected.amount)}</p></>}
                 </div>
                 <div>
                   <p className="text-xs text-slate-400">Sudah dibayar</p>
@@ -291,6 +335,7 @@ export default function PortalInvoice() {
                 <Badge className={STATUS_COLOR[selected.status] ?? "bg-slate-100 text-slate-600"}>
                   {STATUS_LABEL[selected.status] ?? selected.status}
                 </Badge>
+                {selected.reconciliationRequired && <span className="text-xs text-red-700">Perlu rekonsiliasi Finance; pembayaran dikunci.</span>}
                 {selected.invoiceStatus && (
                   <span className="text-xs text-slate-500">Invoice: {selected.invoiceStatus}</span>
                 )}
@@ -305,7 +350,9 @@ export default function PortalInvoice() {
                         {new Date(payment.createdAt).toLocaleDateString(dateLocale)} · {payment.paymentMethod ?? "Manual"}
                       </span>
                       <span className="font-medium text-slate-700">
-                        {idr(payment.amount)} · {STATUS_LABEL[payment.status] ?? payment.status}
+                        {idr(payment.amount)} · {payment.refundStatus==='refunded'?'Dikembalikan penuh':payment.refundStatus==='partially_refunded'?'Refund parsial':STATUS_LABEL[payment.status] ?? payment.status}
+                        {(payment.refundedAmount??0)>0 && <span className="block text-xs text-slate-500">Refund: {idr(payment.refundedAmount??0)}</span>}
+                        {payment.providerMerchantTradeNo && <span className="block text-xs text-slate-500 break-all">Referensi: {payment.providerMerchantTradeNo}</span>}
                       </span>
                     </div>
                   ))}
@@ -322,7 +369,7 @@ export default function PortalInvoice() {
                 </div>
               )}
 
-              {selected.status !== "paid" && (selected.outstanding ?? 0) > 0 && selected.invoiceStatus === "invoiced" && (
+              {selected.status !== "paid" && selected.status !== "cancelled" && !selected.reconciliationRequired && Number.isFinite(selected.outstanding) && (selected.outstanding ?? 0) > 0 && selected.invoiceStatus === "invoiced" && (
                 <Button
                   onClick={() => void submitPayment()}
                   disabled={paymentSubmitting}

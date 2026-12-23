@@ -30,11 +30,13 @@ export function centsAsDecimal(cents) {
 }
 
 export function invoiceBalance(invoice, totals) {
-  const total = moneyCents(invoice.grand_total, { database: true, positive: true });
+  const gross = moneyCents(invoice.grand_total, { database: true, positive: true });
+  const credit = moneyCents(totals.credit_notes ?? 0, { database: true });
+  const total = gross-credit;
   const recorded = moneyCents(invoice.amount_paid, { database: true });
   const paid = moneyCents(totals.paid, { database: true });
   const reserved = moneyCents(totals.reserved, { database: true });
-  if (String(totals.invalid_amounts) !== "0" || recorded !== paid ||
+  if (String(totals.invalid_amounts) !== "0" || credit > gross || recorded !== paid ||
       paid > total || reserved > total - paid) {
     throw billingError(409, "Saldo invoice dan pembayaran tidak konsisten; perlu rekonsiliasi.");
   }
