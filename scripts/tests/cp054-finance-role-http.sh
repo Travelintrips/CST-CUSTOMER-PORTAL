@@ -27,6 +27,6 @@ done
 test "$ready" = 1
 docker run --pull never --rm --network "container:$db_id" --memory 512m --cpus 1 \
   -v "$repo:/app:ro" -v "$deps:/app/node_modules:ro" -w /app \
-  -e CP054_ISOLATED=1 -e APP_ENV=test -e NODE_ENV=test -e CP055_SERVICE_ONLY="${CP055_SERVICE_ONLY:-0}" \
+  -e CP054_ISOLATED=1 -e APP_ENV=test -e NODE_ENV=test -e CP056_ADJUSTMENT_ONLY="${CP056_ADJUSTMENT_ONLY:-0}" -e CP055_SERVICE_ONLY="${CP055_SERVICE_ONLY:-0}" \
   -e SUPABASE_DATABASE_URL_DEV=postgresql://cp054_fixture:cp054-fixture-only@127.0.0.1:5432/cp054_fixture \
   "$node_image" node scripts/tests/cp054-finance-role-http.postgres-test.mjs
